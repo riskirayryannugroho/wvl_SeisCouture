@@ -20,7 +20,18 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Snap to road/track.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
 - **Smoothing** of free-hand lines (Chaikin) when snapping is off.
 - **Single arbitrary source/receiver points**, point deletion, undo of the last vertex, and deletion of the last line or of a selected line.
-- Automatic SP numbering: source line *n* starts at `1000·n + 1`, receiver line *n* at `5000 + 1000·(n−1) + 1`, and arbitrary points at 9001 (sources) or 19001 (receivers).
+- Automatic SP numbering: source line *n* starts at `1000·n + 1`, receiver line *n* at `5000 + 1000·(n−1) + 1`, and arbitrary points at 9001 (sources) or 19001 (receivers). Line ids are never reused after a line is deleted.
+
+**Editing**
+- **Delete target toggle** (Sources / Receivers / Both). It applies to every delete tool, so you can clear receivers in an area without touching the sources on top of them.
+- **Delete a whole line** by clicking it on the map. The line under the cursor is highlighted. This works for digitized lines and for CSV-loaded lines (grouped by their `Line` column).
+- **Delete by rectangle** (drag a box) or **by polygon** (click vertices, then right-click to close). You confirm before anything is removed.
+- **Source infill on receiver lines**: generates a source line along one receiver line, or along all of them at once.
+  - **Factor 1** puts a source at every receiver interval; **factor 2** at every second interval (double the receiver interval).
+  - **In between** places sources midway between receivers; **Same** places them on the receiver positions.
+  - In *In between* mode, no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
+
+![Edit tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
 
 **Fold analysis**
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
@@ -116,13 +127,13 @@ The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (
 7. Go to the **Fold** tab and click **Calculate Fold Map**. Use the *Full / Near / Mid / Far Offset* tabs to switch views.
 8. **Statistics tab → Export Sources CSV / Export Receivers CSV** to save the design.
 
-To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6.
+To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6. Alternatively, go to the **Edit** tab and click **Create Infill Sources** to put sources along the receiver lines.
 
 ---
 
 ## How to use
 
-The window has a toolbar (digitize modes), a sidebar with five tabs, and the map. The status bar shows the cursor's map coordinates.
+The window has a toolbar (digitize and delete modes), a sidebar with six tabs, and the map. The status bar shows the cursor's map coordinates.
 
 ### Toolbar and keyboard shortcuts
 
@@ -134,6 +145,9 @@ The window has a toolbar (digitize modes), a sidebar with five tabs, and the map
 | ✦ +SrcPt | `Shift+S` | Each click places one arbitrary source point. |
 | ▲ +RecPt | `Shift+R` | Each click places one arbitrary receiver point. |
 | ✕ DelPt | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
+| ✂ DelLine | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
+| ⬚ DelRect | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
+| ⬠ DelPoly | `Shift+B` | Click polygon vertices, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
 | ↩ Undo Vertex | `Ctrl+Z` | Remove the last vertex of the line in progress. |
 | 🗑 Del Last Line | `Del` | Delete the most recently digitized line. |
 | ⛶ Fit All | `F` | Zoom to the extent of all data. |
@@ -145,6 +159,9 @@ The window has a toolbar (digitize modes), a sidebar with five tabs, and the map
 
 - **Files**: load and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); choose the snap layer; and toggle the display of each layer.
 - **Digitize**: set the source and receiver intervals, the snap on/off switch, the max snap distance (default 25 m) and smoothing. It also has *Finish* / *Cancel* for the line in progress and a list of digitized lines and points (double-click an item to delete it).
+- **Edit**: has two panels.
+  - *Delete Tools*: the delete target (Sources / Receivers / Both) and buttons for the four delete modes.
+  - *Source Infill on Receiver Line*: pick a receiver line (or all of them), the factor (1 = same interval as the receivers, 2 = double), and the mode (*In between* or *Same*), then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can delete it like any other line.
 - **Fold**: set the bin size and calculate the fold. Here you also set the offset classification (auto or manual near/far thresholds) and choose which fold map is displayed and its colour-scale max.
 - **Statistics**: shows the survey summary and holds the CSV export buttons.
 - **Fold Map I/O**: export the current fold map (full/near/mid/far) to CSV, load maps A and B, stack them, and choose which map to display.
@@ -167,6 +184,7 @@ The file must be comma-delimited with a header row. Column names are case-insens
 | `X`, `Y` | yes | Projected coordinates in the project CRS (metres) |
 | `Z` | no | Elevation. Defaults to 0. |
 | `SP` | no | Station number. `SHOTPOINT` or `RECNO` are also accepted. If absent, stations are numbered 1…N. |
+| `Line` | no | Line number. Used to group the stations for *Delete Line* and *Source Infill*; stations within a line are ordered by `SP`. If absent, the whole file counts as one line. |
 
 Any other columns are ignored.
 

@@ -91,7 +91,7 @@ def main():
     win._act_pan.trigger()
 
     # Fold
-    win._sidebar.setCurrentIndex(2)
+    win._sidebar.setCurrentIndex(3)
     win.on_calculate_fold()
     win._vmax_spin.setValue(int(np.percentile(win.data.fold_full[win.data.fold_full > 0], 98)))
     shot(app, win, '02_fold_full.png')
@@ -101,7 +101,7 @@ def main():
 
     # Statistics, zoomed in on a line crossing with the bin grid shown
     win._fold_tabs.setCurrentIndex(0)
-    win._sidebar.setCurrentIndex(3)
+    win._sidebar.setCurrentIndex(4)
     win.on_bin_grid_toggled(True)
     ax = win.canvas.ax
     cx, cy = roads.geometry['West Track'].intersection(roads.geometry['Ridge Road']).coords[0]
@@ -109,6 +109,26 @@ def main():
     ax.set_ylim(cy - 240, cy + 240)
     win.canvas.redraw_all(win.data)
     shot(app, win, '04_statistics_bingrid.png')
+
+    # Edit tab: infill sources between receivers on CSV line 1 (factor 2),
+    # with a receiver delete polygon in progress
+    win.on_bin_grid_toggled(False)
+    win._set_fold_visible(False)
+    win._sidebar.setCurrentIndex(2)
+    win._infill_line_combo.setCurrentIndex(1)
+    win._infill_factor.setValue(2)
+    win._rad_infill_between.setChecked(True)
+    win.on_create_infill()
+    win._rad_del_rec.setChecked(True)
+    win._act_del_poly.trigger()
+    ex, ey = roads.geometry['East Track'].intersection(roads.geometry['Ridge Road']).coords[0]
+    ax.set_xlim(ex - 1300, ex + 500)
+    ax.set_ylim(ey - 700, ey + 700)
+    win.canvas.temp_vertices = [(ex - 1150, ey - 250), (ex - 700, ey - 420),
+                                (ex - 380, ey - 120), (ex - 650, ey + 230),
+                                (ex - 1100, ey + 150)]
+    win.canvas.redraw_all(win.data)
+    shot(app, win, '05_edit_infill_delete.png')
 
     win.close()
 

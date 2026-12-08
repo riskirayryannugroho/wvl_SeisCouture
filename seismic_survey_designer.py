@@ -32,6 +32,8 @@ import matplotlib
 matplotlib.use('Qt5Agg')
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
+from matplotlib.path import Path as MplPath
+from matplotlib.patches import Rectangle
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -582,9 +584,9 @@ def stack_fold_maps(map_a: dict, map_b: dict) -> dict:
 # POINT SEARCH HELPER
 # ============================================================
 
-def _find_nearest_point(mx, my, data, tolerance):
+def _find_nearest_point(mx, my, data, tolerance, include_src=True, include_rec=True):
     """Return dict describing the closest survey point within *tolerance*,
-    or None if nothing qualifies.
+    or None if nothing qualifies. include_src / include_rec restrict the search.
 
     Returned keys: collection, x, y, sp, line_obj, df_index
     collection values: 'loaded_src', 'loaded_rec', 'arb_src', 'arb_rec',
@@ -611,15 +613,76 @@ def _find_nearest_point(mx, my, data, tolerance):
                 'df_index': df.index[i],
             }
 
-    _check(data.loaded_sources,   'loaded_src')
-    _check(data.loaded_receivers, 'loaded_rec')
-    _check(data.source_arb_pts,   'arb_src')
-    _check(data.receiver_arb_pts, 'arb_rec')
-    for sl in data.source_lines:
-        _check(sl.points_df, 'line_src', sl)
-    for rl in data.receiver_lines:
-        _check(rl.points_df, 'line_rec', rl)
+    if include_src:
+        _check(data.loaded_sources, 'loaded_src')
+        _check(data.source_arb_pts, 'arb_src')
+        for sl in data.source_lines:
+            _check(sl.points_df, 'line_src', sl)
+    if include_rec:
+        _check(data.loaded_receivers, 'loaded_rec')
+        _check(data.receiver_arb_pts, 'arb_rec')
+        for rl in data.receiver_lines:
+            _check(rl.points_df, 'line_rec', rl)
     return best
+
+
+def _loaded_line_values(df: pd.DataFrame) -> np.ndarray:
+    """Per-point CSV line number of a loaded station table (0 when the CSV had none)."""
+    if 'line' in df.columns:
+        return pd.to_numeric(df['line'], errors='coerce').fillna(0).astype(int).values
+    return np.zeros(len(df), dtype=int)
+
+
+def _find_nearest_line(mx, my, data, tolerance, include_src=True, include_rec=True):
+    """Return the whole line that owns the survey point nearest the cursor.
+
+    Digitized lines are returned as their SurveyLine; CSV-loaded stations are
+    grouped by their Line column (the whole CSV if it had none). Arbitrary
+    points belong to no line, so they return None.
+
+    Returned keys: collection, line_obj, mask, label, x, y
+    """
+    pt = _find_nearest_point(mx, my, data, tolerance, include_src, include_rec)
+    if pt is None or pt['collection'] in ('arb_src', 'arb_rec'):
+        return None
+    col = pt['collection']
+    if col in ('line_src', 'line_rec'):
+        lo = pt['line_obj']
+        return {'collection': col, 'line_obj': lo, 'mask': None, 'label': lo.label,
+                'x': lo.points_df['x'].values, 'y': lo.points_df['y'].values}
+
+    df = data.loaded_sources if col == 'loaded_src' else data.loaded_receivers
+    vals = _loaded_line_values(df)
+    line_val = int(vals[df.index.get_loc(pt['df_index'])])
+    mask = vals == line_val
+    kind = 'source' if col == 'loaded_src' else 'receiver'
+    label = (f"loaded {kind} CSV line {line_val}" if len(np.unique(vals)) > 1
+             else f"all loaded {kind} CSV points")
+    return {'collection': col, 'line_obj': None, 'mask': mask, 'label': label,
+            'x': df['x'].values[mask], 'y': df['y'].values[mask]}
+
+
+def infill_points_on_line(rec_xyz: np.ndarray, factor: int = 1, mode: str = 'between',
+                          max_gap_factor: float = 3.0) -> np.ndarray:
+    """Source positions for infill along one receiver line.
+
+    rec_xyz : (N, 3) receiver x, y, z ordered along the line.
+    factor  : 1 = one source per receiver interval, 2 = every second interval, ...
+    mode    : 'same'    - on top of every factor-th receiver
+              'between' - midway between receivers, in every factor-th gap
+    Gaps longer than max_gap_factor x the median gap (line breaks, or two lines
+    in one CSV without a Line column) get no 'between' source.
+    Returns an (M, 3) array.
+    """
+    rec_xyz = np.asarray(rec_xyz, dtype=np.float64).reshape(-1, 3)
+    if mode == 'same':
+        return rec_xyz[::factor]
+    if len(rec_xyz) < 2:
+        return np.empty((0, 3))
+    gaps = np.hypot(np.diff(rec_xyz[:, 0]), np.diff(rec_xyz[:, 1]))
+    mids = (rec_xyz[:-1] + rec_xyz[1:]) / 2.0
+    keep = gaps <= max_gap_factor * np.median(gaps)
+    return mids[::factor][keep[::factor]]
 
 
 # ============================================================
@@ -636,6 +699,10 @@ class MapCanvas(FigureCanvasQTAgg):
         'receiver_line'  - same as source_line
         'source_point'   - each left-click places one source point immediately
         'receiver_point' - each left-click places one receiver point immediately
+        'delete_point'   - left-click removes the nearest point
+        'delete_line'    - left-click removes the whole line under the cursor
+        'delete_rect'    - drag a rectangle; points inside are removed
+        'delete_poly'    - click polygon vertices, right-click / double-click to close
     """
 
     # Qt signals
@@ -644,6 +711,8 @@ class MapCanvas(FigureCanvasQTAgg):
     arb_point_placed  = pyqtSignal(float, float)  # arbitrary single point placed
     mouse_moved       = pyqtSignal(float, float)  # cursor moved (for status bar)
     point_delete_requested = pyqtSignal(float, float)  # left-click in delete_point mode
+    line_delete_requested  = pyqtSignal(float, float)  # left-click in delete_line mode
+    area_selected          = pyqtSignal(object)        # [(x, y), ...] rectangle / polygon
 
     def __init__(self, parent=None):
         self.fig = Figure(figsize=(14, 14), dpi=100)
@@ -664,6 +733,12 @@ class MapCanvas(FigureCanvasQTAgg):
         # Delete-mode hover state
         self._hover_artist = None
         self._hover_data = None   # SurveyData reference set by main window
+        self._del_src: bool = True   # delete target, set from the Edit tab
+        self._del_rec: bool = True
+
+        # delete_rect drag state
+        self._rect_start = None
+        self._rect_patch = None
 
         # Display flags (controlled by MainWindow)
         self._show_fold: bool = False
@@ -693,9 +768,10 @@ class MapCanvas(FigureCanvasQTAgg):
         self.ax.callbacks.connect('ylim_changed', self._on_view_changed)
 
         # Connect matplotlib mouse events
-        self.mpl_connect('button_press_event', self._on_mouse_press)
-        self.mpl_connect('motion_notify_event', self._on_mouse_move)
-        self.mpl_connect('scroll_event',        self._on_scroll)
+        self.mpl_connect('button_press_event',   self._on_mouse_press)
+        self.mpl_connect('button_release_event', self._on_mouse_release)
+        self.mpl_connect('motion_notify_event',  self._on_mouse_move)
+        self.mpl_connect('scroll_event',         self._on_scroll)
 
     def set_mode(self, mode: str):
         self.mode = mode
@@ -703,18 +779,31 @@ class MapCanvas(FigureCanvasQTAgg):
             self.setCursor(Qt.OpenHandCursor)
         elif mode in ('source_point', 'receiver_point'):
             self.setCursor(Qt.PointingHandCursor)
-        elif mode == 'delete_point':
+        elif mode in ('delete_point', 'delete_line'):
             self.setCursor(Qt.ForbiddenCursor)
         else:
             self.setCursor(Qt.CrossCursor)
-        # Clear in-progress line when switching away from line modes
-        if mode not in ('source_line', 'receiver_line'):
+        # Clear in-progress line / polygon when switching to another mode
+        if mode not in ('source_line', 'receiver_line', 'delete_poly'):
             self.temp_vertices.clear()
             self._clear_temp_drawing()
+        self._clear_rect_drag()
         # Clear hover highlight when leaving delete mode
-        if mode != 'delete_point':
+        if mode not in ('delete_point', 'delete_line'):
             self._clear_hover_marker()
             self._hover_data = None
+
+    def _finish_temp(self):
+        """Finish the in-progress line, or close the delete polygon."""
+        if self.mode == 'delete_poly':
+            if len(self.temp_vertices) >= 3:
+                verts = list(self.temp_vertices)
+                self.temp_vertices.clear()
+                self._clear_temp_drawing()
+                self.draw_idle()
+                self.area_selected.emit(verts)
+        else:
+            self.line_finished.emit()
 
     def _on_mouse_press(self, event):
         if event.inaxes != self.ax or event.xdata is None:
@@ -730,14 +819,22 @@ class MapCanvas(FigureCanvasQTAgg):
                 self.point_delete_requested.emit(x, y)
                 return
 
+            if self.mode == 'delete_line':
+                self.line_delete_requested.emit(x, y)
+                return
+
+            if self.mode == 'delete_rect':
+                self._rect_start = (x, y)
+                return
+
             if self.mode in ('source_point', 'receiver_point'):
                 self.arb_point_placed.emit(x, y)
                 return
 
-            # Line mode: double-click (< 350ms) finishes the line
+            # Line / polygon mode: double-click (< 350ms) finishes
             if (now - self._last_click_time) < 0.35:
                 if len(self.temp_vertices) >= 1:
-                    self.line_finished.emit()
+                    self._finish_temp()
                 self._last_click_time = 0.0
                 return
 
@@ -746,16 +843,43 @@ class MapCanvas(FigureCanvasQTAgg):
             self._update_temp_drawing()
             self.point_added.emit(x, y)
 
-        elif event.button == 3:  # Right click → finish line
-            if self.mode in ('source_line', 'receiver_line'):
+        elif event.button == 3:  # Right click → finish line / close polygon
+            if self.mode in ('source_line', 'receiver_line', 'delete_poly'):
                 if len(self.temp_vertices) >= 2:
-                    self.line_finished.emit()
+                    self._finish_temp()
+
+    def _on_mouse_release(self, event):
+        if self.mode != 'delete_rect' or self._rect_start is None:
+            return
+        x0, y0 = self._rect_start
+        x1, y1 = (event.xdata, event.ydata) if event.xdata is not None else (x0, y0)
+        self._clear_rect_drag()
+        if x0 != x1 and y0 != y1:
+            self.area_selected.emit([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+    def _clear_rect_drag(self):
+        self._rect_start = None
+        if self._rect_patch is not None:
+            try:
+                self._rect_patch.remove()
+            except Exception:
+                pass
+            self._rect_patch = None
+            self.draw_idle()
 
     def _on_mouse_move(self, event):
         if event.inaxes == self.ax and event.xdata is not None:
             self.mouse_moved.emit(event.xdata, event.ydata)
-            if self.mode == 'delete_point':
+            if self.mode in ('delete_point', 'delete_line'):
                 self._update_hover_marker(event.xdata, event.ydata)
+            elif self.mode == 'delete_rect' and self._rect_start is not None:
+                x0, y0 = self._rect_start
+                if self._rect_patch is None:
+                    self._rect_patch = self.ax.add_patch(Rectangle(
+                        (x0, y0), 0, 0, fill=True, fc='magenta', alpha=0.15,
+                        ec='magenta', lw=1.5, ls='--', zorder=22))
+                self._rect_patch.set_bounds(x0, y0, event.xdata - x0, event.ydata - y0)
+                self.draw_idle()
 
     def _on_scroll(self, event):
         """Zoom in/out centred on the cursor using the mouse wheel."""
@@ -777,9 +901,11 @@ class MapCanvas(FigureCanvasQTAgg):
         verts = self.temp_vertices
         if not verts:
             return
-        color = '#e41a1c' if self.mode == 'source_line' else '#377eb8'
+        color = {'source_line': '#e41a1c', 'delete_poly': 'magenta'}.get(self.mode, '#377eb8')
         xs = [v[0] for v in verts]
         ys = [v[1] for v in verts]
+        if self.mode == 'delete_poly' and len(verts) >= 3:
+            xs.append(xs[0]); ys.append(ys[0])   # preview the closed polygon
         if len(xs) > 1:
             self._temp_line, = self.ax.plot(xs, ys, '--', color=color,
                                              lw=1.5, alpha=0.75, zorder=20)
@@ -819,16 +945,18 @@ class MapCanvas(FigureCanvasQTAgg):
         return n_px * abs(xlim[1] - xlim[0]) / w
 
     def _update_hover_marker(self, mx: float, my: float):
-        """Highlight the nearest survey point in delete_point mode."""
+        """Highlight the nearest survey point (delete_point) or line (delete_line)."""
         if self._hover_data is None:
             return
-        result = _find_nearest_point(mx, my, self._hover_data, self._px_to_data(10))
+        finder = _find_nearest_line if self.mode == 'delete_line' else _find_nearest_point
+        result = finder(mx, my, self._hover_data, self._px_to_data(10),
+                        self._del_src, self._del_rec)
         self._clear_hover_marker()
         if result is not None:
+            xs, ys = np.atleast_1d(result['x']), np.atleast_1d(result['y'])
             self._hover_artist = self.ax.scatter(
-                [result['x']], [result['y']],
-                s=140, facecolors='none', edgecolors='yellow',
-                linewidths=2.5, zorder=25,
+                xs, ys, s=140 if len(xs) == 1 else 60, facecolors='none',
+                edgecolors='yellow', linewidths=2.5 if len(xs) == 1 else 1.5, zorder=25,
             )
             self.draw_idle()
 
@@ -913,7 +1041,7 @@ class MapCanvas(FigureCanvasQTAgg):
                 self.ax.text(sl.points_df['x'].iloc[mid],
                              sl.points_df['y'].iloc[mid],
                              sl.label, fontsize=7, color=sl.color, zorder=8,
-                             ha='center', va='bottom',
+                             ha='center', va='bottom', clip_on=True,
                              bbox=dict(boxstyle='round,pad=0.1', fc='white', alpha=0.6))
 
         # --- 7. Digitized receiver lines ---
@@ -928,7 +1056,7 @@ class MapCanvas(FigureCanvasQTAgg):
                 self.ax.text(rl.points_df['x'].iloc[mid],
                              rl.points_df['y'].iloc[mid],
                              rl.label, fontsize=7, color=rl.color, zorder=8,
-                             ha='center', va='bottom',
+                             ha='center', va='bottom', clip_on=True,
                              bbox=dict(boxstyle='round,pad=0.1', fc='white', alpha=0.6))
 
         # --- 8. Arbitrary source points ---
@@ -1306,6 +1434,30 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_del_pt.setShortcut("D")
         grp.addAction(self._act_del_pt); tb.addAction(self._act_del_pt)
 
+        self._act_del_line = QAction("✂ DelLine", self)
+        self._act_del_line.setCheckable(True)
+        self._act_del_line.setToolTip(
+            "Delete Line  [L]  — click any point of a line to remove the whole line\n"
+            "(target set in the Edit tab)")
+        self._act_del_line.setShortcut("L")
+        grp.addAction(self._act_del_line); tb.addAction(self._act_del_line)
+
+        self._act_del_rect = QAction("⬚ DelRect", self)
+        self._act_del_rect.setCheckable(True)
+        self._act_del_rect.setToolTip(
+            "Delete by Rectangle  [B]  — drag a box; points inside are removed\n"
+            "(target set in the Edit tab)")
+        self._act_del_rect.setShortcut("B")
+        grp.addAction(self._act_del_rect); tb.addAction(self._act_del_rect)
+
+        self._act_del_poly = QAction("⬠ DelPoly", self)
+        self._act_del_poly.setCheckable(True)
+        self._act_del_poly.setToolTip(
+            "Delete by Polygon  [Shift+B]  — click vertices, right-click to close;\n"
+            "points inside are removed (target set in the Edit tab)")
+        self._act_del_poly.setShortcut("Shift+B")
+        grp.addAction(self._act_del_poly); tb.addAction(self._act_del_poly)
+
         tb.addSeparator()
 
         self._act_undo = QAction("↩ Undo Vertex", self)
@@ -1355,6 +1507,7 @@ class SeismicSurveyDesigner(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._build_files_tab(),     "Files")
         tabs.addTab(self._build_digitize_tab(),  "Digitize")
+        tabs.addTab(self._build_edit_tab(),      "Edit")
         tabs.addTab(self._build_fold_tab(),      "Fold")
         tabs.addTab(self._build_stats_tab(),     "Statistics")
         tabs.addTab(self._build_foldmap_tab(),   "Fold Map I/O")
@@ -1563,6 +1716,75 @@ class SeismicSurveyDesigner(QMainWindow):
         lay.addStretch()
         return w
 
+    # ---------- Edit Tab ----------
+
+    def _build_edit_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        # Delete tools
+        dg = QGroupBox("Delete Tools")
+        dl = QVBoxLayout(dg)
+        dl.addWidget(QLabel("Delete target:"))
+        tr = QHBoxLayout()
+        self._rad_del_src  = QRadioButton("Sources")
+        self._rad_del_rec  = QRadioButton("Receivers")
+        self._rad_del_both = QRadioButton("Both")
+        self._rad_del_both.setChecked(True)
+        for rb in [self._rad_del_src, self._rad_del_rec, self._rad_del_both]:
+            tr.addWidget(rb)
+        dl.addLayout(tr)
+        br = QHBoxLayout()
+        for act in [self._act_del_pt, self._act_del_line,
+                    self._act_del_rect, self._act_del_poly]:
+            b = QPushButton(act.text())
+            b.setToolTip(act.toolTip())
+            b.clicked.connect(act.trigger)
+            br.addWidget(b)
+        dl.addLayout(br)
+        hint = QLabel("DelPt: click a point  |  DelLine: click a line  |  "
+                      "DelRect: drag a box  |  DelPoly: click vertices, right-click to close.\n"
+                      "Only the chosen target is affected. Area deletes ask for confirmation.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:gray;font-size:9px;")
+        dl.addWidget(hint)
+        lay.addWidget(dg)
+
+        # Source infill on receiver lines
+        ig = QGroupBox("Source Infill on Receiver Line")
+        il = QVBoxLayout(ig)
+        il.addWidget(QLabel("Receiver line:"))
+        self._infill_line_combo = QComboBox()
+        il.addWidget(self._infill_line_combo)
+
+        fr = QHBoxLayout()
+        fr.addWidget(QLabel("Factor:"))
+        self._infill_factor = QSpinBox()
+        self._infill_factor.setRange(1, 10)
+        self._infill_factor.setValue(1)
+        self._infill_factor.setToolTip(
+            "1 = one source per receiver interval (same interval as receivers)\n"
+            "2 = one source every second receiver interval (double interval)")
+        fr.addWidget(self._infill_factor)
+        fr.addStretch()
+        il.addLayout(fr)
+
+        self._rad_infill_between = QRadioButton("In between  (midway between receivers)")
+        self._rad_infill_same    = QRadioButton("Same  (on receiver positions)")
+        self._rad_infill_between.setChecked(True)
+        il.addWidget(self._rad_infill_between)
+        il.addWidget(self._rad_infill_same)
+
+        self._btn_infill = QPushButton("Create Infill Sources")
+        self._btn_infill.setToolTip("Adds one new source line per receiver line")
+        il.addWidget(self._btn_infill)
+        lay.addWidget(ig)
+
+        lay.addStretch()
+        return w
+
     # ---------- Fold Tab ----------
 
     def _build_fold_tab(self) -> QWidget:
@@ -1762,6 +1984,9 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_src_pt.triggered.connect(   lambda: self.on_mode_changed('source_point'))
         self._act_rec_pt.triggered.connect(   lambda: self.on_mode_changed('receiver_point'))
         self._act_del_pt.triggered.connect(   lambda: self.on_mode_changed('delete_point'))
+        self._act_del_line.triggered.connect( lambda: self.on_mode_changed('delete_line'))
+        self._act_del_rect.triggered.connect( lambda: self.on_mode_changed('delete_rect'))
+        self._act_del_poly.triggered.connect( lambda: self.on_mode_changed('delete_poly'))
         self._act_undo.triggered.connect(     self.on_undo_vertex)
         self._act_del_last.triggered.connect( self.on_delete_last_line)
 
@@ -1771,6 +1996,13 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas.arb_point_placed.connect(      self.on_arb_point_placed)
         self.canvas.mouse_moved.connect(           self._on_mouse_moved)
         self.canvas.point_delete_requested.connect(self.on_delete_point_at)
+        self.canvas.line_delete_requested.connect( self.on_delete_line_at)
+        self.canvas.area_selected.connect(         self.on_delete_area)
+
+        # Edit tab
+        for rb in [self._rad_del_src, self._rad_del_rec, self._rad_del_both]:
+            rb.toggled.connect(self._on_delete_target_changed)
+        self._btn_infill.clicked.connect(self.on_create_infill)
 
         # Files tab
         self._btn_load_tiff.clicked.connect(       self.on_load_geotiff)
@@ -1841,6 +2073,9 @@ class SeismicSurveyDesigner(QMainWindow):
         'source_point':   'Add Source Point  (each click places one point)',
         'receiver_point': 'Add Receiver Point  (each click places one point)',
         'delete_point':   'Delete Point  (click any point to remove it)',
+        'delete_line':    'Delete Line  (click a line to remove the whole line)',
+        'delete_rect':    'Delete by Rectangle  (drag a box around points)',
+        'delete_poly':    'Delete by Polygon  (click vertices, right-click to close)',
     }
 
     def on_mode_changed(self, mode: str):
@@ -1873,7 +2108,8 @@ class SeismicSurveyDesigner(QMainWindow):
         self._status_lbl.setText(f"Mode: {self._MODE_NAMES.get(mode, mode)}")
         self._vtx_lbl.setText("Vertices: 0")
         # Provide canvas with data reference for delete-mode hover highlighting
-        self.canvas._hover_data = self.data if mode == 'delete_point' else None
+        self.canvas._hover_data = (self.data if mode in ('delete_point', 'delete_line')
+                                   else None)
 
     # ----------------------------------------------------------
     # CANVAS SLOTS
@@ -1906,15 +2142,16 @@ class SeismicSurveyDesigner(QMainWindow):
         smooth_on = self._chk_smooth.isChecked()
         max_dist = self._snap_dist.value()
 
-        # Starting SP number
+        # Line id / starting SP number. Ids continue after the highest existing
+        # one, so deleting a line never makes the next line reuse an id.
         if is_src:
             n = len(self.data.source_lines)
-            start_sp = 1000 * (n + 1) + 1
-            line_id = n + 1
+            line_id = self._next_line_id(self.data.source_lines)
+            start_sp = 1000 * line_id + 1
         else:
             n = len(self.data.receiver_lines)
-            start_sp = 5000 + 1000 * n + 1
-            line_id = n + 1
+            line_id = self._next_line_id(self.data.receiver_lines)
+            start_sp = 5000 + 1000 * (line_id - 1) + 1
 
         # Generate points. Spacing is always measured ALONG the final path so
         # every interval comes out at the set distance (e.g. 25 m).
@@ -2019,7 +2256,8 @@ class SeismicSurveyDesigner(QMainWindow):
         and individual points within digitized lines.
         """
         tol = self.canvas._px_to_data(10)
-        result = _find_nearest_point(mx, my, self.data, tol)
+        result = _find_nearest_point(mx, my, self.data, tol,
+                                     self.canvas._del_src, self.canvas._del_rec)
 
         if result is None:
             self._status_lbl.setText("No point within click tolerance")
@@ -2075,6 +2313,190 @@ class SeismicSurveyDesigner(QMainWindow):
         self._update_lines_list()
         self._update_statistics()
         self._status_lbl.setText(msg)
+
+    def _on_delete_target_changed(self):
+        self.canvas._del_src = not self._rad_del_rec.isChecked()
+        self.canvas._del_rec = not self._rad_del_src.isChecked()
+        self.canvas._clear_hover_marker()
+        target = ("sources" if self._rad_del_src.isChecked() else
+                  "receivers" if self._rad_del_rec.isChecked() else "sources and receivers")
+        self._status_lbl.setText(f"Delete tools now affect {target}")
+
+    def _refresh_csv_count_labels(self):
+        for df, lbl in [(self.data.loaded_sources, self._src_csv_lbl),
+                        (self.data.loaded_receivers, self._rec_csv_lbl)]:
+            if df is not None:
+                lbl.setText(re.sub(r'\(\d+ pts\)', f'({len(df)} pts)', lbl.text()))
+
+    def _after_edit(self, msg: str):
+        self.canvas._clear_hover_marker()
+        self._refresh_csv_count_labels()
+        self.canvas.redraw_all(self.data)
+        self._update_lines_list()
+        self._update_statistics()
+        self._status_lbl.setText(msg)
+
+    def on_delete_line_at(self, mx: float, my: float):
+        """Remove the whole line (digitized, or a CSV Line group) nearest the click."""
+        tol = self.canvas._px_to_data(10)
+        res = _find_nearest_line(mx, my, self.data, tol,
+                                 self.canvas._del_src, self.canvas._del_rec)
+        if res is None:
+            self._status_lbl.setText("No line within click tolerance")
+            return
+        n = len(res['x'])
+        reply = QMessageBox.question(self, "Delete Line",
+                                     f"Delete {res['label']}  ({n} points)?",
+                                     QMessageBox.Yes | QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+
+        col = res['collection']
+        if col == 'line_src':
+            self.data.source_lines.remove(res['line_obj'])
+        elif col == 'line_rec':
+            self.data.receiver_lines.remove(res['line_obj'])
+        elif col == 'loaded_src':
+            self.data.loaded_sources = (
+                self.data.loaded_sources[~res['mask']].reset_index(drop=True))
+        elif col == 'loaded_rec':
+            self.data.loaded_receivers = (
+                self.data.loaded_receivers[~res['mask']].reset_index(drop=True))
+        self._after_edit(f"Deleted {res['label']}  ({n} points)")
+
+    def on_delete_area(self, verts: list):
+        """Remove every targeted point inside a rectangle / polygon."""
+        path = MplPath(np.asarray(verts, dtype=np.float64))
+
+        def _inside(df):
+            if df is None or len(df) == 0:
+                return np.zeros(0, dtype=bool)
+            return path.contains_points(df[['x', 'y']].to_numpy(dtype=np.float64))
+
+        groups = []   # (kind, loaded-CSV attr, arbitrary-points attr, digitized lines)
+        if self.canvas._del_src:
+            groups.append(('src', 'loaded_sources', 'source_arb_pts', self.data.source_lines))
+        if self.canvas._del_rec:
+            groups.append(('rec', 'loaded_receivers', 'receiver_arb_pts', self.data.receiver_lines))
+
+        counts = {'src': 0, 'rec': 0}
+        for kind, loaded_attr, arb_attr, lines in groups:
+            counts[kind] += int(_inside(getattr(self.data, loaded_attr)).sum())
+            counts[kind] += int(_inside(getattr(self.data, arb_attr)).sum())
+            counts[kind] += sum(int(_inside(l.points_df).sum()) for l in lines)
+
+        if counts['src'] + counts['rec'] == 0:
+            self._status_lbl.setText("No targeted points inside the selected area")
+            return
+        reply = QMessageBox.question(
+            self, "Delete Points in Area",
+            f"Delete {counts['src']} source and {counts['rec']} receiver points "
+            f"inside the selected area?",
+            QMessageBox.Yes | QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+
+        removed_lines = []
+        for kind, loaded_attr, arb_attr, lines in groups:
+            df = getattr(self.data, loaded_attr)
+            if df is not None and len(df):
+                setattr(self.data, loaded_attr, df[~_inside(df)].reset_index(drop=True))
+            df = getattr(self.data, arb_attr)
+            if len(df):
+                setattr(self.data, arb_attr, df[~_inside(df)].reset_index(drop=True))
+            for line in list(lines):
+                line.points_df = line.points_df[~_inside(line.points_df)].reset_index(drop=True)
+                if len(line.points_df) == 0:
+                    lines.remove(line)
+                    removed_lines.append(line.label)
+
+        msg = f"Deleted {counts['src']} sources and {counts['rec']} receivers"
+        if removed_lines:
+            msg += f"  (emptied lines removed: {', '.join(removed_lines)})"
+        self._after_edit(msg)
+
+    # ----------------------------------------------------------
+    # SOURCE INFILL
+    # ----------------------------------------------------------
+
+    @staticmethod
+    def _next_line_id(lines: list) -> int:
+        return max((l.line_id for l in lines), default=0) + 1
+
+    def _receiver_line_choices(self) -> list:
+        """[(label, rec_df ordered along the line), ...] for every receiver line."""
+        choices = [(rl.label, rl.points_df) for rl in self.data.receiver_lines]
+        df = self.data.loaded_receivers
+        if df is not None and len(df):
+            vals = _loaded_line_values(df)
+            uniq = np.unique(vals)
+            for v in uniq:
+                grp = df[vals == v].sort_values('sp', kind='mergesort')
+                label = f"CSV RecLine {v}" if len(uniq) > 1 else "CSV receivers"
+                choices.append((label, grp))
+        return choices
+
+    def _update_infill_combo(self):
+        current = self._infill_line_combo.currentText()
+        self._infill_line_combo.clear()
+        choices = self._receiver_line_choices()
+        if choices:
+            self._infill_line_combo.addItem(f"(all receiver lines: {len(choices)})")
+        for label, df in choices:
+            self._infill_line_combo.addItem(f"{label}  ({len(df)} pts)")
+        idx = self._infill_line_combo.findText(current)
+        if idx >= 0:
+            self._infill_line_combo.setCurrentIndex(idx)
+
+    def on_create_infill(self):
+        """Create one source line per chosen receiver line, at receiver
+        positions ('same') or midway between them ('between'), every
+        factor-th receiver interval."""
+        choices = self._receiver_line_choices()
+        if not choices:
+            QMessageBox.warning(self, "Warning",
+                                "No receiver lines. Load a receiver CSV or digitize receiver lines first.")
+            return
+        sel = self._infill_line_combo.currentIndex()
+        targets = choices if sel <= 0 else [choices[sel - 1]]
+        factor = self._infill_factor.value()
+        mode = 'same' if self._rad_infill_same.isChecked() else 'between'
+
+        made, n_pts = [], 0
+        for rec_label, rec_df in targets:
+            rec_xyz = rec_df[['x', 'y', 'z']].to_numpy(dtype=np.float64)
+            pts = infill_points_on_line(rec_xyz, factor, mode)
+            if len(pts) == 0:
+                continue
+            gaps = np.hypot(np.diff(rec_xyz[:, 0]), np.diff(rec_xyz[:, 1]))
+            rec_interval = float(np.median(gaps)) if len(gaps) else 0.0
+
+            line_id = self._next_line_id(self.data.source_lines)
+            start_sp = 1000 * line_id + 1
+            points_df = pd.DataFrame({
+                'point_idx': np.arange(1, len(pts) + 1),
+                'sp':        start_sp + np.arange(len(pts)),
+                'x': pts[:, 0], 'y': pts[:, 1], 'z': pts[:, 2],
+            })
+            points_df['line_id'] = line_id
+            n = len(self.data.source_lines)
+            self.data.source_lines.append(SurveyLine(
+                line_id=line_id, line_type='source',
+                label=f"SrcLine {line_id} (infill {rec_label})",
+                vertices=[tuple(p) for p in rec_xyz[:, :2]],
+                points_df=points_df,
+                interval=rec_interval * factor,
+                snapped=False,
+                color=SRC_LINE_COLORS[n % len(SRC_LINE_COLORS)]))
+            made.append(line_id)
+            n_pts += len(pts)
+
+        if not made:
+            self._status_lbl.setText("Infill produced no sources (receiver lines too short?)")
+            return
+        self._after_edit(
+            f"Infill: {len(made)} source line(s), {n_pts} sources  "
+            f"(factor {factor}, {'on receivers' if mode == 'same' else 'in between'})")
 
     def on_undo_vertex(self):
         if self.canvas.temp_vertices:
@@ -2228,7 +2650,7 @@ class SeismicSurveyDesigner(QMainWindow):
             self.canvas.redraw_all(self.data)
 
     def _load_csv_points(self, path: str) -> pd.DataFrame:
-        """Load comma-delimited CSV. Required columns: X, Y. Optional: Z, SP."""
+        """Load comma-delimited CSV. Required columns: X, Y. Optional: Z, SP, LINE."""
         df = pd.read_csv(path, sep=',')
         # Normalize column names to uppercase, stripped
         df.columns = [c.strip().upper() for c in df.columns]
@@ -2254,6 +2676,11 @@ class SeismicSurveyDesigner(QMainWindow):
             result['sp'] = pd.to_numeric(df[sp_col], errors='coerce').fillna(0).astype(int)
         else:
             result['sp'] = range(1, len(df) + 1)
+        # Line number groups the stations for Delete Line and Source Infill
+        if 'LINE' in cols:
+            result['line'] = pd.to_numeric(df['LINE'], errors='coerce').fillna(0).astype(int)
+        else:
+            result['line'] = 0
 
         result = result.dropna(subset=['x', 'y']).reset_index(drop=True)
         return result
@@ -2289,6 +2716,7 @@ class SeismicSurveyDesigner(QMainWindow):
             self.canvas.redraw_all(self.data)
             self.canvas.fit_to_data(self.data)
             self._update_statistics()
+            self._update_lines_list()
             self._status_lbl.setText(
                 f"Receiver CSV loaded: {len(df)} points from {os.path.basename(path)}")
         except Exception as e:
@@ -2607,6 +3035,7 @@ class SeismicSurveyDesigner(QMainWindow):
                 f"[REC-PT]  SP={sp}  ({row['x']:.1f}, {row['y']:.1f})")
             item.setData(Qt.UserRole, {'type': 'rec_pt', 'sp': sp})
             self._lines_list.addItem(item)
+        self._update_infill_combo()
 
     def on_delete_selected_item(self):
         """Delete whichever line or point is currently selected in the list."""
