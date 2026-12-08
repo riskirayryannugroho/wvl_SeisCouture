@@ -1,0 +1,3112 @@
+"""
+Seismic Survey Designer
+=======================
+Interactive tool for seismic survey design with GIS overlay,
+digitizing, fold map calculation, and CSV export.
+
+Requirements:
+    pip install PyQt5 matplotlib numpy pandas geopandas rasterio shapely scipy pyproj
+
+Run:
+    python seismic_survey_designer.py
+"""
+
+import sys
+import time
+import os
+import re
+import pickle
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import rasterio
+import rasterio.enums
+import rasterio.windows
+from shapely.geometry import LineString
+from scipy.spatial import cKDTree
+
+import matplotlib
+matplotlib.use('Qt5Agg')
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.figure import Figure
+
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QSplitter, QTabWidget, QGroupBox, QPushButton, QLabel, QLineEdit,
+    QDoubleSpinBox, QSpinBox, QCheckBox, QRadioButton, QComboBox,
+    QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
+    QToolBar, QAction, QActionGroup, QTextEdit, QSizePolicy
+)
+from PyQt5.QtCore import Qt, pyqtSignal, QSize, QTimer
+from PyQt5.QtGui import QFont
+
+# ============================================================
+# CONSTANTS
+# ============================================================
+
+DEFAULT_EPSG = 326254          # JGD2011 TM2 (Kuju project)
+DEFAULT_SRC_INTERVAL = 50  # meters
+DEFAULT_REC_INTERVAL = 25  # meters
+DEFAULT_SNAP_DIST = 25     # meters
+DEFAULT_BIN_SIZE = 25.0      # meters
+DEFAULT_RASTER_DPI = 300    # ≈ 2000 px / 14" figsize — raster detail level
+
+SRC_LINE_COLORS = ['#e41a1c', '#ff7f00', '#e6ab02', '#a65628', '#984ea3',
+                   '#f781bf', '#d95f02', '#7570b3']
+REC_LINE_COLORS = ['#377eb8', '#4daf4a', '#00ced1', '#1f78b4', '#006d2c',
+                   '#0570b0', '#2ca25f', '#6a3d9a']
+
+# ============================================================
+# DATA MODEL
+# ============================================================
+
+@dataclass
+class SurveyLine:
+    """One digitized source or receiver line with all generated points."""
+    line_id: int
+    line_type: str          # 'source' or 'receiver'
+    label: str
+    vertices: list          # [(x,y)...] raw clicked vertices (unlimited)
+    points_df: pd.DataFrame # cols: line_id, point_idx, sp, x, y, z
+    interval: float         # spacing in meters
+    snapped: bool
+    color: str
+
+
+class SurveyData:
+    """Central application data store."""
+
+    def __init__(self):
+        # GIS layers
+        self.raster_dataset = None
+        self.raster_epsg: int = DEFAULT_EPSG
+        self.vector_layers: list = []       # [{'name': str, 'gdf': GeoDataFrame}]
+        self.snap_gdf = None
+        self.snap_tree = None
+        self.snap_coords = None             # np.ndarray (N,2)
+
+        # Loaded CSV survey points
+        self.loaded_sources: Optional[pd.DataFrame] = None
+        self.loaded_receivers: Optional[pd.DataFrame] = None
+
+        # Digitized lines
+        self.source_lines: list = []
+        self.receiver_lines: list = []
+
+        # Arbitrary single points
+        _arb_cols = ['pt_id', 'sp', 'x', 'y', 'z']
+        self.source_arb_pts: pd.DataFrame = pd.DataFrame(columns=_arb_cols)
+        self.receiver_arb_pts: pd.DataFrame = pd.DataFrame(columns=_arb_cols)
+
+        # Fold maps
+        self.fold_full = None
+        self.fold_near = None
+        self.fold_mid = None
+        self.fold_far = None
+        self.fold_x_edges = None
+        self.fold_y_edges = None
+        self.fold_bin_size: float = DEFAULT_BIN_SIZE
+        self.offset_thresholds: Optional[tuple] = None  # (near_max_m, far_min_m, far_max_m)
+
+        # Loaded / stacked fold maps (Fold Map I/O tab)
+        # Each is {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray}
+        self.fold_map_A: Optional[dict] = None
+        self.fold_map_B: Optional[dict] = None
+        self.fold_stacked: Optional[dict] = None
+
+    def all_source_points(self) -> pd.DataFrame:
+        dfs = []
+        if self.loaded_sources is not None and len(self.loaded_sources) > 0:
+            tmp = self.loaded_sources.copy()
+            tmp['line_id'] = 0
+            tmp['point_idx'] = range(1, len(tmp) + 1)
+            dfs.append(tmp[['line_id', 'point_idx', 'sp', 'x', 'y', 'z']])
+        for sl in self.source_lines:
+            dfs.append(sl.points_df[['line_id', 'point_idx', 'sp', 'x', 'y', 'z']])
+        if len(self.source_arb_pts) > 0:
+            tmp = self.source_arb_pts.copy()
+            tmp['line_id'] = -1
+            tmp = tmp.rename(columns={'pt_id': 'point_idx'})
+            dfs.append(tmp[['line_id', 'point_idx', 'sp', 'x', 'y', 'z']])
+        if not dfs:
+            return pd.DataFrame(columns=['line_id', 'point_idx', 'sp', 'x', 'y', 'z'])
+        return pd.concat(dfs, ignore_index=True)
+
+    def all_receiver_points(self) -> pd.DataFrame:
+        dfs = []
+        if self.loaded_receivers is not None and len(self.loaded_receivers) > 0:
+            tmp = self.loaded_receivers.copy()
+            tmp['line_id'] = 0
+            tmp['point_idx'] = range(1, len(tmp) + 1)
+            dfs.append(tmp[['line_id', 'point_idx', 'sp', 'x', 'y', 'z']])
+        for rl in self.receiver_lines:
+            dfs.append(rl.points_df[['line_id', 'point_idx', 'sp', 'x', 'y', 'z']])
+        if len(self.receiver_arb_pts) > 0:
+            tmp = self.receiver_arb_pts.copy()
+            tmp['line_id'] = -1
+            tmp = tmp.rename(columns={'pt_id': 'point_idx'})
+            dfs.append(tmp[['line_id', 'point_idx', 'sp', 'x', 'y', 'z']])
+        if not dfs:
+            return pd.DataFrame(columns=['line_id', 'point_idx', 'sp', 'x', 'y', 'z'])
+        return pd.concat(dfs, ignore_index=True)
+
+    def get_statistics(self) -> dict:
+        src_loaded = len(self.loaded_sources) if self.loaded_sources is not None else 0
+        rec_loaded = len(self.loaded_receivers) if self.loaded_receivers is not None else 0
+        src_dig = sum(len(sl.points_df) for sl in self.source_lines)
+        rec_dig = sum(len(rl.points_df) for rl in self.receiver_lines)
+        src_arb = len(self.source_arb_pts)
+        rec_arb = len(self.receiver_arb_pts)
+        s = {
+            'src_loaded': src_loaded, 'src_dig': src_dig, 'src_arb': src_arb,
+            'src_total': src_loaded + src_dig + src_arb,
+            'n_src_lines': len(self.source_lines),
+            'rec_loaded': rec_loaded, 'rec_dig': rec_dig, 'rec_arb': rec_arb,
+            'rec_total': rec_loaded + rec_dig + rec_arb,
+            'n_rec_lines': len(self.receiver_lines),
+            'fold_min': None, 'fold_max': None, 'fold_mean': None,
+            'fold_median': None, 'fold_coverage': None,
+            'near_max': None, 'far_min': None, 'far_max': None,
+        }
+        if self.fold_full is not None:
+            nonzero = self.fold_full[self.fold_full > 0]
+            total_bins = self.fold_full.size
+            s.update({
+                'fold_min': int(self.fold_full.min()),
+                'fold_max': int(self.fold_full.max()),
+                'fold_mean': float(np.mean(nonzero)) if len(nonzero) else 0.0,
+                'fold_median': float(np.median(nonzero)) if len(nonzero) else 0.0,
+                'fold_coverage': 100.0 * len(nonzero) / total_bins if total_bins > 0 else 0.0,
+            })
+        if self.offset_thresholds:
+            s['near_max'], s['far_min'], s['far_max'] = self.offset_thresholds
+        return s
+
+    def next_src_sp(self) -> int:
+        used = set(self.source_arb_pts['sp'].tolist()) if len(self.source_arb_pts) > 0 else set()
+        sp = 9001
+        while sp in used:
+            sp += 1
+        return sp
+
+    def next_rec_sp(self) -> int:
+        used = set(self.receiver_arb_pts['sp'].tolist()) if len(self.receiver_arb_pts) > 0 else set()
+        sp = 19001
+        while sp in used:
+            sp += 1
+        return sp
+
+
+# ============================================================
+# GEOMETRY ENGINE
+# ============================================================
+
+def interpolate_points_along_line(vertices: list, interval: float,
+                                   start_sp: int = 1001,
+                                   z_default: float = 0.0) -> pd.DataFrame:
+    """
+    Generate evenly spaced points along a multi-segment polyline.
+    Supports unlimited vertices for tracing irregular roads/tracks.
+    """
+    if len(vertices) < 2:
+        return pd.DataFrame(columns=['point_idx', 'sp', 'x', 'y', 'z'])
+    line = LineString(vertices)
+    total_len = line.length
+    if total_len < 1e-6:
+        return pd.DataFrame(columns=['point_idx', 'sp', 'x', 'y', 'z'])
+
+    # Step in exact `interval` increments for as many full steps as fit on
+    # the line. Any leftover distance (< interval) is left uncovered rather
+    # than snapping a final point to the endpoint, which would otherwise
+    # produce an irregular last segment shorter (or longer, pre-clamp) than
+    # `interval`. The tiny epsilon guards against float round-off making an
+    # exact multiple (e.g. 300.0 / 25.0) come out as 11.999999999997 steps.
+    n_steps = int((total_len + 1e-6) // interval)
+    distances = np.arange(n_steps + 1) * interval
+    records = []
+    for i, d in enumerate(distances):
+        pt = line.interpolate(min(d, total_len))
+        records.append({
+            'point_idx': i + 1,
+            'sp': start_sp + i,
+            'x': pt.x,
+            'y': pt.y,
+            'z': z_default,
+        })
+    return pd.DataFrame(records)
+
+
+def densify_polyline(vertices: list, step: float) -> np.ndarray:
+    """Sample a polyline every *step* metres, returning an (N, 2) coord array.
+
+    Used to snap a whole traced path to a road (snap the dense samples, then
+    re-space at the target interval along the snapped path) rather than
+    snapping only the interval points, which distorts along-road spacing.
+    """
+    if len(vertices) < 2:
+        return np.array(vertices, dtype=np.float64).reshape(-1, 2)
+    line = LineString(vertices)
+    total = line.length
+    if total < 1e-6:
+        return np.array(vertices, dtype=np.float64).reshape(-1, 2)
+    dists = np.arange(0.0, total + step * 0.5, step)
+    coords = [(line.interpolate(min(d, total)).x,
+               line.interpolate(min(d, total)).y) for d in dists]
+    return np.array(coords, dtype=np.float64)
+
+
+def smooth_polyline(vertices: list, iterations: int = 2) -> list:
+    """Smooth a polyline with Chaikin's corner-cutting algorithm.
+
+    Endpoints are preserved; each iteration replaces every interior corner
+    with two points at the 1/4 and 3/4 positions of its adjacent segments,
+    rounding sharp mouse-clicked corners without overshoot. A straight 2-point
+    line is returned unchanged in shape.
+    """
+    pts = [(float(x), float(y)) for x, y in vertices]
+    if len(pts) < 3 or iterations < 1:
+        return pts
+    for _ in range(iterations):
+        new_pts = [pts[0]]
+        for i in range(len(pts) - 1):
+            (px, py), (qx, qy) = pts[i], pts[i + 1]
+            new_pts.append((0.75 * px + 0.25 * qx, 0.75 * py + 0.25 * qy))
+            new_pts.append((0.25 * px + 0.75 * qx, 0.25 * py + 0.75 * qy))
+        new_pts.append(pts[-1])
+        pts = new_pts
+    return pts
+
+
+def _dedupe_consecutive(coords: np.ndarray, tol: float = 1e-6) -> np.ndarray:
+    """Drop consecutive near-duplicate points.
+
+    Snapping many dense samples to a coarse road grid can map several in a row
+    onto the same vertex; those duplicates would otherwise create a degenerate
+    or zero-length LineString segment when re-spacing.
+    """
+    if len(coords) == 0:
+        return coords
+    keep = [coords[0]]
+    for p in coords[1:]:
+        if np.hypot(p[0] - keep[-1][0], p[1] - keep[-1][1]) > tol:
+            keep.append(p)
+    return np.array(keep, dtype=np.float64)
+
+
+def build_snap_tree(snap_gdf: gpd.GeoDataFrame, densify_interval: float = 5.0):
+    """Build a cKDTree from densified points along shapefile geometries.
+
+    Rather than using only existing vertices (which may be hundreds of metres
+    apart), each line/polygon ring is sampled every *densify_interval* metres so
+    that snap works for any point close to the line, not just near a vertex.
+    """
+    coords_list = []
+    for geom in snap_gdf.geometry:
+        if geom is None:
+            continue
+        gtype = geom.geom_type
+
+        # Collect individual line-like objects
+        if gtype == 'Point':
+            coords_list.append((geom.x, geom.y))
+            continue
+        elif gtype == 'LineString':
+            lines = [geom]
+        elif gtype == 'MultiLineString':
+            lines = list(geom.geoms)
+        elif gtype == 'Polygon':
+            lines = [geom.exterior] + list(geom.interiors)
+        elif gtype == 'MultiPolygon':
+            lines = []
+            for g in geom.geoms:
+                lines.append(g.exterior)
+                lines.extend(g.interiors)
+        else:
+            continue
+
+        # Densify each line by sampling every densify_interval metres
+        for line in lines:
+            total = line.length
+            if total < 1e-6:
+                coords_list.extend(line.coords)
+                continue
+            dists = np.arange(0.0, total + densify_interval * 0.5, densify_interval)
+            for d in dists:
+                pt = line.interpolate(min(d, total))
+                coords_list.append((pt.x, pt.y))
+
+    if not coords_list:
+        return None, None
+    coords_array = np.array(coords_list, dtype=np.float64)
+    return cKDTree(coords_array), coords_array
+
+
+def snap_points_to_road(points_df: pd.DataFrame, snap_tree,
+                         snap_coords: np.ndarray,
+                         max_snap_dist: float = 50.0) -> pd.DataFrame:
+    """Snap each point to the nearest road vertex within max_snap_dist."""
+    if snap_tree is None or len(points_df) == 0:
+        return points_df
+    pts = points_df[['x', 'y']].values.astype(np.float64)
+    dists, idxs = snap_tree.query(pts, k=1, workers=1)  # workers=1 required on Windows
+    result = points_df.copy()
+    mask = dists <= max_snap_dist
+    if mask.any():
+        result.loc[mask, 'x'] = snap_coords[idxs[mask], 0]
+        result.loc[mask, 'y'] = snap_coords[idxs[mask], 1]
+    return result
+
+
+def snap_single_point(x: float, y: float, snap_tree,
+                       snap_coords: np.ndarray,
+                       max_snap_dist: float = 50.0):
+    """Snap a single coordinate. Returns (snapped_x, snapped_y)."""
+    if snap_tree is None:
+        return x, y
+    pt = np.array([[x, y]], dtype=np.float64)
+    dist, idx = snap_tree.query(pt, k=1, workers=1)
+    if dist[0] <= max_snap_dist:
+        return float(snap_coords[idx[0], 0]), float(snap_coords[idx[0], 1])
+    return x, y
+
+
+# ============================================================
+# FOLD ENGINE
+# ============================================================
+
+def calculate_fold_map(src_xy: np.ndarray, rec_xy: np.ndarray,
+                        bin_size: float = 25.0,
+                        x_edges: np.ndarray = None,
+                        y_edges: np.ndarray = None):
+    """
+    Compute full-offset CMP fold map using chunked vectorized broadcasting.
+    CMP = midpoint between each source-receiver pair.
+    """
+    n_src, n_rec = len(src_xy), len(rec_xy)
+    if n_src == 0 or n_rec == 0:
+        return None, x_edges, y_edges
+
+    if x_edges is None:
+        x_min = min(src_xy[:, 0].min(), rec_xy[:, 0].min()) - bin_size
+        x_max = max(src_xy[:, 0].max(), rec_xy[:, 0].max()) + bin_size
+        y_min = min(src_xy[:, 1].min(), rec_xy[:, 1].min()) - bin_size
+        y_max = max(src_xy[:, 1].max(), rec_xy[:, 1].max()) + bin_size
+        x_edges = np.arange(x_min, x_max + bin_size, bin_size)
+        y_edges = np.arange(y_min, y_max + bin_size, bin_size)
+
+    ny = len(y_edges) - 1
+    nx = len(x_edges) - 1
+    fold = np.zeros((ny, nx), dtype=np.float32)
+
+    CHUNK = 500
+    for i in range(0, n_src, CHUNK):
+        src_chunk = src_xy[i:i + CHUNK]                       # (chunk, 2)
+        cmp_x = (src_chunk[:, 0:1] + rec_xy[:, 0].reshape(1, -1)) / 2.0
+        cmp_y = (src_chunk[:, 1:2] + rec_xy[:, 1].reshape(1, -1)) / 2.0
+        h, _, _ = np.histogram2d(cmp_x.ravel(), cmp_y.ravel(),
+                                  bins=[x_edges, y_edges])
+        fold += h.T.astype(np.float32)
+    return fold, x_edges, y_edges
+
+
+def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
+                                 x_edges: np.ndarray, y_edges: np.ndarray,
+                                 mode: str = 'auto',
+                                 near_threshold=None,
+                                 far_threshold=None,
+                                 far_max=None):
+    """
+    Compute near/mid/far offset fold maps.
+    Auto mode: split at 33rd and 66th percentile; far_max = max offset.
+    Manual mode: use supplied near_threshold, far_threshold, and far_max.
+    Far offset is value-bounded: far_threshold <= off <= far_max.
+    """
+    n_src, n_rec = len(src_xy), len(rec_xy)
+    if n_src == 0 or n_rec == 0:
+        return None, None, None, None, None, None
+
+    if mode == 'auto':
+        # Sample up to 5000 sources for percentile estimation
+        sample = src_xy[::max(1, n_src // 5000)]
+        off_x = sample[:, 0:1] - rec_xy[:, 0].reshape(1, -1)
+        off_y = sample[:, 1:2] - rec_xy[:, 1].reshape(1, -1)
+        all_off = np.sqrt(off_x ** 2 + off_y ** 2).ravel()
+        near_max = float(np.percentile(all_off, 33))
+        far_min  = float(np.percentile(all_off, 66))
+        far_max  = float(np.max(all_off))
+    else:
+        near_max = near_threshold
+        far_min  = far_threshold
+        if far_max is None:
+            far_max = float('inf')
+
+    ny, nx = len(y_edges) - 1, len(x_edges) - 1
+    fold_near = np.zeros((ny, nx), dtype=np.float32)
+    fold_mid  = np.zeros((ny, nx), dtype=np.float32)
+    fold_far  = np.zeros((ny, nx), dtype=np.float32)
+
+    CHUNK = 500
+    for i in range(0, n_src, CHUNK):
+        src_chunk = src_xy[i:i + CHUNK]
+        cmp_x = (src_chunk[:, 0:1] + rec_xy[:, 0].reshape(1, -1)) / 2.0
+        cmp_y = (src_chunk[:, 1:2] + rec_xy[:, 1].reshape(1, -1)) / 2.0
+        off = np.sqrt((src_chunk[:, 0:1] - rec_xy[:, 0].reshape(1, -1)) ** 2 +
+                      (src_chunk[:, 1:2] - rec_xy[:, 1].reshape(1, -1)) ** 2)
+
+        for fold_arr, mask in [
+            (fold_near, off < near_max),
+            (fold_mid,  (off >= near_max) & (off < far_min)),
+            (fold_far,  (off >= far_min) & (off <= far_max)),
+        ]:
+            cx, cy = cmp_x[mask], cmp_y[mask]
+            if len(cx) > 0:
+                h, _, _ = np.histogram2d(cx, cy, bins=[x_edges, y_edges])
+                fold_arr += h.T.astype(np.float32)
+
+    return fold_near, fold_mid, fold_far, near_max, far_min, far_max
+
+
+# ============================================================
+# FOLD MAP I/O HELPERS
+# ============================================================
+
+def export_fold_to_csv(fold: np.ndarray, x_edges: np.ndarray,
+                       y_edges: np.ndarray, filepath: str) -> None:
+    """Export a 2-D fold array as a CSV with columns x_center, y_center, fold.
+
+    Only non-zero bins are written (zeros are masked for display anyway).
+    """
+    x_centers = (x_edges[:-1] + x_edges[1:]) / 2.0
+    y_centers = (y_edges[:-1] + y_edges[1:]) / 2.0
+    rows = []
+    for iy in range(fold.shape[0]):
+        for ix in range(fold.shape[1]):
+            v = fold[iy, ix]
+            if v > 0:
+                rows.append((x_centers[ix], y_centers[iy], float(v)))
+    df = pd.DataFrame(rows, columns=['x_center', 'y_center', 'fold'])
+    df['x_center'] = df['x_center'].round(3)
+    df['y_center'] = df['y_center'].round(3)
+    df['fold'] = df['fold'].astype(int)
+    df.to_csv(filepath, index=False)
+
+
+def load_fold_from_csv(filepath: str) -> dict:
+    """Load a fold map CSV (x_center, y_center, fold) and reconstruct the grid.
+
+    Bin size is inferred from the minimum spacing between unique x-center values.
+    Returns {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray}.
+    """
+    df = pd.read_csv(filepath)
+    df.columns = [c.strip().lower() for c in df.columns]
+    required = {'x_center', 'y_center', 'fold'}
+    if not required.issubset(df.columns):
+        raise ValueError(f"CSV must contain columns: {required}. Found: {list(df.columns)}")
+
+    xs = np.sort(df['x_center'].unique())
+    ys = np.sort(df['y_center'].unique())
+
+    if len(xs) < 2 or len(ys) < 2:
+        # Single row/col – bin size cannot be inferred; fall back to difference
+        if len(xs) == 1 and len(ys) >= 2:
+            bin_size = float(np.min(np.diff(ys)))
+        elif len(ys) == 1 and len(xs) >= 2:
+            bin_size = float(np.min(np.diff(xs)))
+        else:
+            raise ValueError("Not enough distinct bin positions to infer bin size.")
+    else:
+        bin_size = float(min(np.min(np.diff(xs)), np.min(np.diff(ys))))
+
+    half = bin_size / 2.0
+    x_edges = np.arange(xs[0] - half, xs[-1] + half + bin_size * 0.01, bin_size)
+    y_edges = np.arange(ys[0] - half, ys[-1] + half + bin_size * 0.01, bin_size)
+
+    nx = len(x_edges) - 1
+    ny = len(y_edges) - 1
+    fold = np.zeros((ny, nx), dtype=np.float32)
+
+    for _, row in df.iterrows():
+        ix = int(round((row['x_center'] - xs[0]) / bin_size))
+        iy = int(round((row['y_center'] - ys[0]) / bin_size))
+        if 0 <= ix < nx and 0 <= iy < ny:
+            fold[iy, ix] = float(row['fold'])
+
+    return {'fold': fold, 'x_edges': x_edges, 'y_edges': y_edges}
+
+
+def stack_fold_maps(map_a: dict, map_b: dict) -> dict:
+    """Stack two fold maps by summing values in matching bins onto a union grid.
+
+    Both maps must share the same bin size (within 0.1 m).
+    Different spatial extents are handled by expanding to the union bounding box.
+    Returns {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray}.
+    """
+    xa, ya, fa = map_a['x_edges'], map_a['y_edges'], map_a['fold']
+    xb, yb, fb = map_b['x_edges'], map_b['y_edges'], map_b['fold']
+
+    dx_a = xa[1] - xa[0]
+    dx_b = xb[1] - xb[0]
+    if abs(dx_a - dx_b) > 0.1:
+        raise ValueError(
+            f"Bin sizes differ: Map A = {dx_a:.2f} m, Map B = {dx_b:.2f} m. "
+            "Both surveys must use the same bin size to stack.")
+
+    bin_size = dx_a
+
+    x_min = min(xa[0], xb[0])
+    x_max = max(xa[-1], xb[-1])
+    y_min = min(ya[0], yb[0])
+    y_max = max(ya[-1], yb[-1])
+
+    x_edges = np.arange(x_min, x_max + bin_size * 0.01, bin_size)
+    y_edges = np.arange(y_min, y_max + bin_size * 0.01, bin_size)
+
+    stacked = np.zeros((len(y_edges) - 1, len(x_edges) - 1), dtype=np.float32)
+
+    def _place(fmap, x_e, y_e):
+        ix0 = int(round((x_e[0] - x_min) / bin_size))
+        iy0 = int(round((y_e[0] - y_min) / bin_size))
+        ny_f, nx_f = fmap.shape
+        stacked[iy0:iy0 + ny_f, ix0:ix0 + nx_f] += fmap
+
+    _place(fa, xa, ya)
+    _place(fb, xb, yb)
+
+    return {'fold': stacked, 'x_edges': x_edges, 'y_edges': y_edges}
+
+
+# ============================================================
+# POINT SEARCH HELPER
+# ============================================================
+
+def _find_nearest_point(mx, my, data, tolerance):
+    """Return dict describing the closest survey point within *tolerance*,
+    or None if nothing qualifies.
+
+    Returned keys: collection, x, y, sp, line_obj, df_index
+    collection values: 'loaded_src', 'loaded_rec', 'arb_src', 'arb_rec',
+                       'line_src', 'line_rec'
+    """
+    best_d2 = tolerance ** 2
+    best = None
+
+    def _check(df, collection, line_obj=None):
+        nonlocal best_d2, best
+        if df is None or len(df) == 0:
+            return
+        xs, ys = df['x'].values, df['y'].values
+        d2 = (xs - mx) ** 2 + (ys - my) ** 2
+        i = int(np.argmin(d2))
+        if d2[i] < best_d2:
+            best_d2 = d2[i]
+            best = {
+                'collection': collection,
+                'x': float(xs[i]),
+                'y': float(ys[i]),
+                'sp': int(df['sp'].iloc[i]) if 'sp' in df.columns else 0,
+                'line_obj': line_obj,
+                'df_index': df.index[i],
+            }
+
+    _check(data.loaded_sources,   'loaded_src')
+    _check(data.loaded_receivers, 'loaded_rec')
+    _check(data.source_arb_pts,   'arb_src')
+    _check(data.receiver_arb_pts, 'arb_rec')
+    for sl in data.source_lines:
+        _check(sl.points_df, 'line_src', sl)
+    for rl in data.receiver_lines:
+        _check(rl.points_df, 'line_rec', rl)
+    return best
+
+
+# ============================================================
+# MAP CANVAS
+# ============================================================
+
+class MapCanvas(FigureCanvasQTAgg):
+    """
+    Embedded matplotlib canvas with interactive digitizing support.
+
+    Modes:
+        'pan'            - default pan/zoom (matplotlib toolbar handles this)
+        'source_line'    - click many vertices, right-click / double-click to finish
+        'receiver_line'  - same as source_line
+        'source_point'   - each left-click places one source point immediately
+        'receiver_point' - each left-click places one receiver point immediately
+    """
+
+    # Qt signals
+    point_added       = pyqtSignal(float, float)  # vertex added to in-progress line
+    line_finished     = pyqtSignal()              # line digitizing completed
+    arb_point_placed  = pyqtSignal(float, float)  # arbitrary single point placed
+    mouse_moved       = pyqtSignal(float, float)  # cursor moved (for status bar)
+    point_delete_requested = pyqtSignal(float, float)  # left-click in delete_point mode
+
+    def __init__(self, parent=None):
+        self.fig = Figure(figsize=(14, 14), dpi=100)
+        self.ax = self.fig.add_subplot(111)
+        self.ax.set_aspect('equal')
+        super().__init__(self.fig)
+        self._raster_dpi: int = DEFAULT_RASTER_DPI
+        self.setParent(parent)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        # Digitize state
+        self.mode: str = 'pan'
+        self.temp_vertices: list = []
+        self._temp_line = None
+        self._temp_scatter = None
+        self._last_click_time: float = 0.0
+
+        # Delete-mode hover state
+        self._hover_artist = None
+        self._hover_data = None   # SurveyData reference set by main window
+
+        # Display flags (controlled by MainWindow)
+        self._show_fold: bool = False
+        self._fold_type: str = 'full'       # 'full', 'near', 'mid', 'far'
+        self._fold_source: str = 'survey'   # 'survey' | 'loaded_A' | 'loaded_B' | 'stacked'
+        self._show_sources: bool = True
+        self._show_receivers: bool = True
+        self._show_raster: bool = True
+        self._show_vectors: bool = True
+        self._fold_vmax: int = 100
+        self._colorbar = None
+
+        # Home extent (user-saved view)
+        self._home_xlim = None
+        self._home_ylim = None
+
+        # Bin grid
+        self._show_bin_grid: bool = False
+
+        # Raster zoom-refresh state
+        self._raster_im = None      # current AxesImage artist for the raster
+        self._last_data = None      # SurveyData ref, for the debounced refresh
+        self._raster_refresh_timer = QTimer(self)
+        self._raster_refresh_timer.setSingleShot(True)
+        self._raster_refresh_timer.timeout.connect(self._refresh_raster_for_view)
+        self.ax.callbacks.connect('xlim_changed', self._on_view_changed)
+        self.ax.callbacks.connect('ylim_changed', self._on_view_changed)
+
+        # Connect matplotlib mouse events
+        self.mpl_connect('button_press_event', self._on_mouse_press)
+        self.mpl_connect('motion_notify_event', self._on_mouse_move)
+        self.mpl_connect('scroll_event',        self._on_scroll)
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+        if mode == 'pan':
+            self.setCursor(Qt.OpenHandCursor)
+        elif mode in ('source_point', 'receiver_point'):
+            self.setCursor(Qt.PointingHandCursor)
+        elif mode == 'delete_point':
+            self.setCursor(Qt.ForbiddenCursor)
+        else:
+            self.setCursor(Qt.CrossCursor)
+        # Clear in-progress line when switching away from line modes
+        if mode not in ('source_line', 'receiver_line'):
+            self.temp_vertices.clear()
+            self._clear_temp_drawing()
+        # Clear hover highlight when leaving delete mode
+        if mode != 'delete_point':
+            self._clear_hover_marker()
+            self._hover_data = None
+
+    def _on_mouse_press(self, event):
+        if event.inaxes != self.ax or event.xdata is None:
+            return
+        if self.mode == 'pan':
+            return
+
+        x, y = event.xdata, event.ydata
+        now = time.time()
+
+        if event.button == 1:  # Left click
+            if self.mode == 'delete_point':
+                self.point_delete_requested.emit(x, y)
+                return
+
+            if self.mode in ('source_point', 'receiver_point'):
+                self.arb_point_placed.emit(x, y)
+                return
+
+            # Line mode: double-click (< 350ms) finishes the line
+            if (now - self._last_click_time) < 0.35:
+                if len(self.temp_vertices) >= 1:
+                    self.line_finished.emit()
+                self._last_click_time = 0.0
+                return
+
+            self._last_click_time = now
+            self.temp_vertices.append((x, y))
+            self._update_temp_drawing()
+            self.point_added.emit(x, y)
+
+        elif event.button == 3:  # Right click → finish line
+            if self.mode in ('source_line', 'receiver_line'):
+                if len(self.temp_vertices) >= 2:
+                    self.line_finished.emit()
+
+    def _on_mouse_move(self, event):
+        if event.inaxes == self.ax and event.xdata is not None:
+            self.mouse_moved.emit(event.xdata, event.ydata)
+            if self.mode == 'delete_point':
+                self._update_hover_marker(event.xdata, event.ydata)
+
+    def _on_scroll(self, event):
+        """Zoom in/out centred on the cursor using the mouse wheel."""
+        if event.inaxes != self.ax:
+            return
+        factor = 0.85 if event.button == 'up' else (1.0 / 0.85)
+        cx, cy = event.xdata, event.ydata
+        xlim = self.ax.get_xlim()
+        ylim = self.ax.get_ylim()
+        self.ax.set_xlim(cx + (xlim[0] - cx) * factor,
+                         cx + (xlim[1] - cx) * factor)
+        self.ax.set_ylim(cy + (ylim[0] - cy) * factor,
+                         cy + (ylim[1] - cy) * factor)
+        self.draw_idle()
+
+    def _update_temp_drawing(self):
+        """Draw rubber-band preview of in-progress line."""
+        self._clear_temp_drawing()
+        verts = self.temp_vertices
+        if not verts:
+            return
+        color = '#e41a1c' if self.mode == 'source_line' else '#377eb8'
+        xs = [v[0] for v in verts]
+        ys = [v[1] for v in verts]
+        if len(xs) > 1:
+            self._temp_line, = self.ax.plot(xs, ys, '--', color=color,
+                                             lw=1.5, alpha=0.75, zorder=20)
+        self._temp_scatter = self.ax.scatter(xs, ys, c=color, s=25,
+                                              zorder=21, marker='o')
+        self.draw_idle()
+
+    def _clear_temp_drawing(self):
+        for artist in [self._temp_line, self._temp_scatter]:
+            if artist is not None:
+                try:
+                    artist.remove()
+                except Exception:
+                    pass
+        self._temp_line = None
+        self._temp_scatter = None
+
+    # ------------------------------------------------------------------
+    # Delete-mode hover helpers
+    # ------------------------------------------------------------------
+
+    def _clear_hover_marker(self):
+        """Remove the yellow hover-highlight marker used in delete_point mode."""
+        if self._hover_artist is not None:
+            try:
+                self._hover_artist.remove()
+            except Exception:
+                pass
+            self._hover_artist = None
+            self.draw_idle()
+
+    def _px_to_data(self, n_px: int = 10) -> float:
+        """Convert *n_px* screen pixels to a data-coordinate distance."""
+        bb = self.ax.get_window_extent()
+        w = bb.width if bb.width > 0 else (self.fig.get_figwidth() * self.fig.dpi)
+        xlim = self.ax.get_xlim()
+        return n_px * abs(xlim[1] - xlim[0]) / w
+
+    def _update_hover_marker(self, mx: float, my: float):
+        """Highlight the nearest survey point in delete_point mode."""
+        if self._hover_data is None:
+            return
+        result = _find_nearest_point(mx, my, self._hover_data, self._px_to_data(10))
+        self._clear_hover_marker()
+        if result is not None:
+            self._hover_artist = self.ax.scatter(
+                [result['x']], [result['y']],
+                s=140, facecolors='none', edgecolors='yellow',
+                linewidths=2.5, zorder=25,
+            )
+            self.draw_idle()
+
+    def redraw_all(self, data: 'SurveyData'):
+        """Full canvas redraw. Saves and restores pan/zoom state."""
+        self._last_data = data
+
+        # Save current view
+        xlim = self.ax.get_xlim()
+        ylim = self.ax.get_ylim()
+        had_view = not (xlim == (0.0, 1.0) and ylim == (0.0, 1.0))
+
+        # Remove old colorbar before clearing axes
+        if self._colorbar is not None:
+            try:
+                self._colorbar.remove()
+            except Exception:
+                pass
+            self._colorbar = None
+
+        self.ax.cla()
+        self._raster_im = None
+        self.ax.set_aspect('equal')
+        self.ax.set_xlabel('X (m)')
+        self.ax.set_ylabel('Y (m)')
+        self.ax.tick_params(labelsize=8)
+
+        # --- 1. Raster background ---
+        if self._show_raster and data.raster_dataset is not None:
+            self._render_raster(data.raster_dataset,
+                                 xlim if had_view else None,
+                                 ylim if had_view else None)
+
+        # --- 1.5. Bin grid ---
+        if self._show_bin_grid:
+            self._render_bin_grid(data)
+
+        # --- 2. Vector overlays ---
+        if self._show_vectors:
+            for layer in data.vector_layers:
+                gdf = layer['gdf']
+                try:
+                    gdf.plot(ax=self.ax, color='#666666', linewidth=0.7,
+                             alpha=0.55, zorder=2)
+                except Exception:
+                    pass
+            # Snap layer highlighted in orange
+            if data.snap_gdf is not None:
+                try:
+                    data.snap_gdf.plot(ax=self.ax, color='orange',
+                                       linewidth=1.3, alpha=0.7, zorder=3)
+                except Exception:
+                    pass
+
+        # --- 3. Fold map ---
+        if self._show_fold:
+            fm = self._resolve_fold_map(data)
+            if fm is not None:
+                self._render_fold(fm['fold'], fm['x_edges'], fm['y_edges'])
+
+        # --- 4. Loaded CSV sources ---
+        if self._show_sources and data.loaded_sources is not None and len(data.loaded_sources) > 0:
+            self.ax.scatter(data.loaded_sources['x'], data.loaded_sources['y'],
+                            c='red', s=6, marker='*', alpha=0.5, zorder=5,
+                            label=f"Src CSV ({len(data.loaded_sources)})")
+
+        # --- 5. Loaded CSV receivers ---
+        if self._show_receivers and data.loaded_receivers is not None and len(data.loaded_receivers) > 0:
+            self.ax.scatter(data.loaded_receivers['x'], data.loaded_receivers['y'],
+                            c='royalblue', s=6, marker='^', alpha=0.5, zorder=5,
+                            label=f"Rec CSV ({len(data.loaded_receivers)})")
+
+        # --- 6. Digitized source lines ---
+        for sl in data.source_lines:
+            vx = [v[0] for v in sl.vertices]
+            vy = [v[1] for v in sl.vertices]
+            self.ax.plot(vx, vy, '--', color=sl.color, lw=0.7, alpha=0.35, zorder=6)
+            if len(sl.points_df) > 0:
+                self.ax.scatter(sl.points_df['x'], sl.points_df['y'],
+                                c=sl.color, s=18, marker='*', zorder=7, alpha=0.9)
+                mid = len(sl.points_df) // 2
+                self.ax.text(sl.points_df['x'].iloc[mid],
+                             sl.points_df['y'].iloc[mid],
+                             sl.label, fontsize=7, color=sl.color, zorder=8,
+                             ha='center', va='bottom',
+                             bbox=dict(boxstyle='round,pad=0.1', fc='white', alpha=0.6))
+
+        # --- 7. Digitized receiver lines ---
+        for rl in data.receiver_lines:
+            vx = [v[0] for v in rl.vertices]
+            vy = [v[1] for v in rl.vertices]
+            self.ax.plot(vx, vy, '--', color=rl.color, lw=0.7, alpha=0.35, zorder=6)
+            if len(rl.points_df) > 0:
+                self.ax.scatter(rl.points_df['x'], rl.points_df['y'],
+                                c=rl.color, s=18, marker='^', zorder=7, alpha=0.9)
+                mid = len(rl.points_df) // 2
+                self.ax.text(rl.points_df['x'].iloc[mid],
+                             rl.points_df['y'].iloc[mid],
+                             rl.label, fontsize=7, color=rl.color, zorder=8,
+                             ha='center', va='bottom',
+                             bbox=dict(boxstyle='round,pad=0.1', fc='white', alpha=0.6))
+
+        # --- 8. Arbitrary source points ---
+        if len(data.source_arb_pts) > 0:
+            self.ax.scatter(data.source_arb_pts['x'], data.source_arb_pts['y'],
+                            c='darkred', s=60, marker='*', zorder=9, alpha=0.95,
+                            edgecolors='black', linewidths=0.4)
+
+        # --- 9. Arbitrary receiver points ---
+        if len(data.receiver_arb_pts) > 0:
+            self.ax.scatter(data.receiver_arb_pts['x'], data.receiver_arb_pts['y'],
+                            c='darkblue', s=60, marker='^', zorder=9, alpha=0.95,
+                            edgecolors='black', linewidths=0.4)
+
+        # --- 10. In-progress rubber-band ---
+        self._update_temp_drawing()
+
+        # Restore view
+        if had_view:
+            self.ax.set_xlim(xlim)
+            self.ax.set_ylim(ylim)
+
+        self.draw_idle()
+
+    def _read_raster_window(self, dataset, xlim, ylim):
+        """Read the portion of *dataset* visible in xlim/ylim at display
+        resolution, using rasterio windowed reads.
+
+        If xlim/ylim is None (no view established yet), falls back to a
+        full-extent read capped at self._raster_dpi resolution — same
+        behavior as before zoom-aware rendering existed.
+
+        Returns (data, extent) where data is the raw band array as read
+        from rasterio, or (None, None) if nothing to draw.
+        """
+        H, W = dataset.height, dataset.width
+        cap_px = self._raster_dpi * max(self.fig.get_figwidth(), self.fig.get_figheight())
+
+        if xlim is None or ylim is None:
+            scale = min(1.0, cap_px / max(H, W))
+            out_h = max(1, int(H * scale))
+            out_w = max(1, int(W * scale))
+            data = dataset.read(
+                out_shape=(dataset.count, out_h, out_w),
+                resampling=rasterio.enums.Resampling.average
+            )
+            t = dataset.transform
+            extent = [t.c, t.c + t.a * W,
+                      t.f + t.e * H, t.f]    # [left, right, bottom, top]
+            return data, extent
+
+        left, right = min(xlim), max(xlim)
+        bottom, top = min(ylim), max(ylim)
+        window = rasterio.windows.from_bounds(left, bottom, right, top,
+                                               transform=dataset.transform)
+        full_window = rasterio.windows.Window(0, 0, W, H)
+        window = window.intersection(full_window)
+        if window.width <= 0 or window.height <= 0:
+            return None, None
+
+        bb = self.ax.get_window_extent()
+        target_w = bb.width if bb.width > 0 else (self.fig.get_figwidth() * self.fig.dpi)
+        target_h = bb.height if bb.height > 0 else (self.fig.get_figheight() * self.fig.dpi)
+        target_w = min(target_w, cap_px)
+        target_h = min(target_h, cap_px)
+        out_w = max(1, int(round(target_w)))
+        out_h = max(1, int(round(target_h)))
+
+        upsampling = window.width < out_w or window.height < out_h
+        resampling = (rasterio.enums.Resampling.bilinear if upsampling
+                      else rasterio.enums.Resampling.average)
+
+        data = dataset.read(
+            window=window,
+            out_shape=(dataset.count, out_h, out_w),
+            resampling=resampling
+        )
+        left, bottom, right, top = rasterio.windows.bounds(window, dataset.transform)
+        extent = [left, right, bottom, top]
+        return data, extent
+
+    def _raster_array_to_image(self, data, count):
+        """Convert a rasterio-read band array into an imshow-ready array."""
+        if count >= 3:
+            rgb = np.dstack([data[0], data[1], data[2]])
+            if rgb.dtype != np.uint8:
+                rmin, rmax = rgb.min(), rgb.max()
+                if rmax > rmin:
+                    rgb = ((rgb.astype(np.float32) - rmin) /
+                           (rmax - rmin) * 255).astype(np.uint8)
+                else:
+                    rgb = np.zeros_like(rgb, dtype=np.uint8)
+            return rgb
+        return data[0].astype(np.float32)
+
+    def _render_raster(self, dataset, xlim=None, ylim=None):
+        """Display GeoTIFF raster as background, windowed/downsampled for performance."""
+        try:
+            data, extent = self._read_raster_window(dataset, xlim, ylim)
+            if data is None:
+                self._raster_im = None
+                return
+            img = self._raster_array_to_image(data, dataset.count)
+            cmap = None if dataset.count >= 3 else 'gray'
+            self._raster_im = self.ax.imshow(img, extent=extent, origin='upper',
+                                              cmap=cmap, zorder=0)
+        except Exception as e:
+            print(f"[Raster render] {e}")
+
+    def _on_view_changed(self, ax):
+        """Debounce pan/zoom: refresh the raster at the new view's resolution
+        shortly after the view stops changing, instead of on every frame."""
+        if self._last_data is not None and self._last_data.raster_dataset is not None \
+                and self._show_raster:
+            self._raster_refresh_timer.start(150)
+
+    def _refresh_raster_for_view(self):
+        """Re-read only the raster (not the full canvas) for the current view."""
+        if self._last_data is None or self._last_data.raster_dataset is None:
+            return
+        if not self._show_raster or self._raster_im is None:
+            return
+        dataset = self._last_data.raster_dataset
+        data, extent = self._read_raster_window(dataset, self.ax.get_xlim(), self.ax.get_ylim())
+        if data is None:
+            return
+        img = self._raster_array_to_image(data, dataset.count)
+        self._raster_im.set_data(img)
+        self._raster_im.set_extent(extent)
+        self.draw_idle()
+
+    def _resolve_fold_map(self, data: 'SurveyData') -> Optional[dict]:
+        """Return the fold map dict to display based on _fold_source.
+
+        For 'survey' source the four offset variants are respected via _fold_type.
+        Returns None when the requested map is not yet available.
+        """
+        if self._fold_source == 'survey':
+            if data.fold_full is None:
+                return None
+            arr = {'full': data.fold_full, 'near': data.fold_near,
+                   'mid':  data.fold_mid,  'far':  data.fold_far
+                   }.get(self._fold_type, data.fold_full)
+            if arr is None:
+                return None
+            return {'fold': arr, 'x_edges': data.fold_x_edges, 'y_edges': data.fold_y_edges}
+        elif self._fold_source == 'loaded_A':
+            return data.fold_map_A
+        elif self._fold_source == 'loaded_B':
+            return data.fold_map_B
+        elif self._fold_source == 'stacked':
+            return data.fold_stacked
+        return None
+
+    def _render_fold(self, fold_array, x_edges, y_edges):
+        """Render fold map as pcolormesh with masked zeros."""
+        if fold_array is None or x_edges is None:
+            return
+        try:
+            X, Y = np.meshgrid(x_edges, y_edges)
+            fold_masked = np.ma.masked_where(fold_array == 0, fold_array)
+            mesh = self.ax.pcolormesh(X, Y, fold_masked, cmap='jet',
+                                       vmin=0, vmax=self._fold_vmax,
+                                       alpha=0.65, shading='flat', zorder=4)
+            self._colorbar = self.fig.colorbar(mesh, ax=self.ax,
+                                                label='Fold Count', shrink=0.7)
+        except Exception as e:
+            print(f"[Fold render] {e}")
+
+    def fit_to_data(self, data: 'SurveyData'):
+        """Auto-fit view extent to all loaded data."""
+        xs, ys = [], []
+        if data.raster_dataset is not None:
+            t = data.raster_dataset.transform
+            xs += [t.c, t.c + t.a * data.raster_dataset.width]
+            ys += [t.f, t.f + t.e * data.raster_dataset.height]
+        for df in [data.loaded_sources, data.loaded_receivers]:
+            if df is not None and len(df) > 0:
+                xs += [df['x'].min(), df['x'].max()]
+                ys += [df['y'].min(), df['y'].max()]
+        if xs and ys:
+            pad_x = max((max(xs) - min(xs)) * 0.05, 200)
+            pad_y = max((max(ys) - min(ys)) * 0.05, 200)
+            self.ax.set_xlim(min(xs) - pad_x, max(xs) + pad_x)
+            self.ax.set_ylim(min(ys) - pad_y, max(ys) + pad_y)
+            self.draw_idle()
+
+    def zoom_out_step(self, factor: float = 1.30):
+        """Expand current view limits around their centre by factor."""
+        xlim = self.ax.get_xlim()
+        ylim = self.ax.get_ylim()
+        cx = (xlim[0] + xlim[1]) / 2
+        cy = (ylim[0] + ylim[1]) / 2
+        hw = (xlim[1] - xlim[0]) / 2 * factor
+        hh = (ylim[1] - ylim[0]) / 2 * factor
+        self.ax.set_xlim(cx - hw, cx + hw)
+        self.ax.set_ylim(cy - hh, cy + hh)
+        self.draw_idle()
+
+    def set_home(self):
+        """Snapshot current axes limits as the user-defined Home extent."""
+        self._home_xlim = self.ax.get_xlim()
+        self._home_ylim = self.ax.get_ylim()
+
+    def go_home(self):
+        """Restore the previously saved Home extent (no-op if not yet set)."""
+        if self._home_xlim is None:
+            return
+        self.ax.set_xlim(self._home_xlim)
+        self.ax.set_ylim(self._home_ylim)
+        self.draw_idle()
+
+    def _render_bin_grid(self, data: 'SurveyData'):
+        """Render the CMP bin grid as a LineCollection overlay."""
+        from matplotlib.collections import LineCollection
+        bin_size = data.fold_bin_size
+
+        # Prefer already-computed fold edges; otherwise derive from data extent
+        if data.fold_x_edges is not None and data.fold_y_edges is not None:
+            x_edges = data.fold_x_edges
+            y_edges = data.fold_y_edges
+        else:
+            xs, ys = [], []
+            for df in [data.loaded_sources, data.loaded_receivers]:
+                if df is not None and len(df) > 0:
+                    xs += [df['x'].min(), df['x'].max()]
+                    ys += [df['y'].min(), df['y'].max()]
+            for sl in data.source_lines + data.receiver_lines:
+                if len(sl.points_df) > 0:
+                    xs += [sl.points_df['x'].min(), sl.points_df['x'].max()]
+                    ys += [sl.points_df['y'].min(), sl.points_df['y'].max()]
+            if data.raster_dataset is not None:
+                t = data.raster_dataset.transform
+                xs += [t.c, t.c + t.a * data.raster_dataset.width]
+                ys += [t.f, t.f + t.e * data.raster_dataset.height]
+            if not xs:
+                return
+            x_edges = np.arange(min(xs) - bin_size, max(xs) + 2 * bin_size, bin_size)
+            y_edges = np.arange(min(ys) - bin_size, max(ys) + 2 * bin_size, bin_size)
+
+        y_min, y_max = float(y_edges[0]), float(y_edges[-1])
+        x_min, x_max = float(x_edges[0]), float(x_edges[-1])
+        segs = []
+        for x in x_edges:
+            segs.append([(float(x), y_min), (float(x), y_max)])
+        for y in y_edges:
+            segs.append([(x_min, float(y)), (x_max, float(y))])
+
+        lc = LineCollection(segs, colors='#888888', linewidths=0.4,
+                            alpha=0.45, zorder=1)
+        self.ax.add_collection(lc)
+
+
+# ============================================================
+# MAIN WINDOW
+# ============================================================
+
+class SeismicSurveyDesigner(QMainWindow):
+    """Main application window for seismic survey design."""
+
+    def __init__(self):
+        super().__init__()
+        self.data = SurveyData()
+        self._raster_path: Optional[str] = None
+        self._shapefile_paths: list = []
+        self._build_ui()
+        self._connect_signals()
+        self.setWindowTitle("Seismic Survey Designer")
+        self.resize(1500, 950)
+
+    # ----------------------------------------------------------
+    # UI CONSTRUCTION
+    # ----------------------------------------------------------
+
+    def _build_ui(self):
+        self._build_menubar()
+        self._build_toolbar()
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(4, 4, 4, 4)
+
+        splitter = QSplitter(Qt.Horizontal)
+
+        self._sidebar = self._build_left_sidebar()
+        self._sidebar.setMinimumWidth(240)
+        self._sidebar.setMaximumWidth(360)
+        splitter.addWidget(self._sidebar)
+
+        map_container = QWidget()
+        map_layout = QVBoxLayout(map_container)
+        map_layout.setContentsMargins(0, 0, 0, 0)
+        map_layout.setSpacing(0)
+        self.canvas = MapCanvas()
+        self._mpl_toolbar = NavigationToolbar2QT(self.canvas, map_container)
+        map_layout.addWidget(self._mpl_toolbar)
+        map_layout.addWidget(self.canvas)
+        splitter.addWidget(map_container)
+
+        splitter.setSizes([270, 1230])
+        root.addWidget(splitter)
+
+        # Status bar
+        self._status_lbl = QLabel("Ready — load GIS files or CSV to begin")
+        self._coord_lbl = QLabel("X: ---  Y: ---")
+        self._coord_lbl.setMinimumWidth(180)
+        self.statusBar().addWidget(self._status_lbl, 1)
+        self.statusBar().addPermanentWidget(self._coord_lbl)
+
+    def _build_menubar(self):
+        mb = self.menuBar()
+        file_menu = mb.addMenu("File")
+        file_menu.addAction("Load GeoTIFF",     self.on_load_geotiff)
+        file_menu.addAction("Load Shapefile",   self.on_load_shapefile)
+        file_menu.addAction("Load Source CSV",  self.on_load_source_csv)
+        file_menu.addAction("Load Receiver CSV",self.on_load_receiver_csv)
+        file_menu.addSeparator()
+        file_menu.addAction("Save Session",     self.on_save_session)
+        file_menu.addAction("Load Session",     self.on_load_session)
+        file_menu.addSeparator()
+        file_menu.addAction("Export Sources CSV",   self.on_export_sources)
+        file_menu.addAction("Export Receivers CSV", self.on_export_receivers)
+        file_menu.addSeparator()
+        file_menu.addAction("Exit", self.close)
+
+    def _build_toolbar(self):
+        tb = QToolBar("Digitize Tools")
+        tb.setIconSize(QSize(18, 18))
+        self.addToolBar(tb)
+
+        grp = QActionGroup(self)
+        grp.setExclusive(True)
+
+        self._act_pan = QAction("✋ Pan", self)
+        self._act_pan.setCheckable(True)
+        self._act_pan.setChecked(True)
+        self._act_pan.setToolTip("Pan / Select  [P]")
+        self._act_pan.setShortcut("P")
+        grp.addAction(self._act_pan); tb.addAction(self._act_pan)
+
+        tb.addSeparator()
+
+        self._act_src_line = QAction("✦ +SrcLine", self)
+        self._act_src_line.setCheckable(True)
+        self._act_src_line.setToolTip("Add Source Line  [S]  — click many vertices, right-click to finish")
+        self._act_src_line.setShortcut("S")
+        grp.addAction(self._act_src_line); tb.addAction(self._act_src_line)
+
+        self._act_rec_line = QAction("▲ +RecLine", self)
+        self._act_rec_line.setCheckable(True)
+        self._act_rec_line.setToolTip("Add Receiver Line  [R]  — click many vertices, right-click to finish")
+        self._act_rec_line.setShortcut("R")
+        grp.addAction(self._act_rec_line); tb.addAction(self._act_rec_line)
+
+        tb.addSeparator()
+
+        self._act_src_pt = QAction("✦ +SrcPt", self)
+        self._act_src_pt.setCheckable(True)
+        self._act_src_pt.setToolTip("Add Arbitrary Source Point  [Shift+S]  — each click places one point")
+        self._act_src_pt.setShortcut("Shift+S")
+        grp.addAction(self._act_src_pt); tb.addAction(self._act_src_pt)
+
+        self._act_rec_pt = QAction("▲ +RecPt", self)
+        self._act_rec_pt.setCheckable(True)
+        self._act_rec_pt.setToolTip("Add Arbitrary Receiver Point  [Shift+R]  — each click places one point")
+        self._act_rec_pt.setShortcut("Shift+R")
+        grp.addAction(self._act_rec_pt); tb.addAction(self._act_rec_pt)
+
+        tb.addSeparator()
+        self._act_del_pt = QAction("✕ DelPt", self)
+        self._act_del_pt.setCheckable(True)
+        self._act_del_pt.setToolTip(
+            "Delete Point  [D]  — click any point on the map to remove it")
+        self._act_del_pt.setShortcut("D")
+        grp.addAction(self._act_del_pt); tb.addAction(self._act_del_pt)
+
+        tb.addSeparator()
+
+        self._act_undo = QAction("↩ Undo Vertex", self)
+        self._act_undo.setToolTip("Undo Last Vertex  [Ctrl+Z]")
+        self._act_undo.setShortcut("Ctrl+Z")
+        tb.addAction(self._act_undo)
+
+        self._act_del_last = QAction("🗑 Del Last Line", self)
+        self._act_del_last.setToolTip("Delete Last Digitized Line  [Del]")
+        self._act_del_last.setShortcut("Del")
+        tb.addAction(self._act_del_last)
+
+        tb.addSeparator()
+
+        self._act_zoom_full = QAction("⛶ Fit All", self)
+        self._act_zoom_full.setToolTip("Fit view to all data  [F]")
+        self._act_zoom_full.setShortcut("F")
+        tb.addAction(self._act_zoom_full)
+
+        self._act_zoom_out = QAction("🔍- Step Out", self)
+        self._act_zoom_out.setToolTip("Zoom out one step  [-]")
+        self._act_zoom_out.setShortcut("-")
+        tb.addAction(self._act_zoom_out)
+
+        tb.addSeparator()
+
+        self._act_set_home = QAction("📌 Set Home", self)
+        self._act_set_home.setToolTip("Save current view as Home extent")
+        tb.addAction(self._act_set_home)
+
+        self._act_go_home = QAction("🏠 Home", self)
+        self._act_go_home.setToolTip("Restore saved Home extent  [H]")
+        self._act_go_home.setShortcut("H")
+        tb.addAction(self._act_go_home)
+
+        tb.addSeparator()
+
+        self._act_bin_grid = QAction("⊞ Bin Grid", self)
+        self._act_bin_grid.setCheckable(True)
+        self._act_bin_grid.setToolTip("Toggle CMP bin grid display  [G]")
+        self._act_bin_grid.setShortcut("G")
+        tb.addAction(self._act_bin_grid)
+
+        self._action_group = grp
+
+    def _build_left_sidebar(self) -> QWidget:
+        tabs = QTabWidget()
+        tabs.addTab(self._build_files_tab(),     "Files")
+        tabs.addTab(self._build_digitize_tab(),  "Digitize")
+        tabs.addTab(self._build_fold_tab(),      "Fold")
+        tabs.addTab(self._build_stats_tab(),     "Statistics")
+        tabs.addTab(self._build_foldmap_tab(),   "Fold Map I/O")
+        return tabs
+
+    # ---------- Files Tab ----------
+
+    def _build_files_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        # GIS group
+        gis = QGroupBox("GIS Layers")
+        gl = QVBoxLayout(gis)
+
+        r1 = QHBoxLayout()
+        self._btn_load_tiff = QPushButton("Load GeoTIFF")
+        self._btn_clear_tiff = QPushButton("Clear")
+        self._btn_clear_tiff.setMaximumWidth(48)
+        r1.addWidget(self._btn_load_tiff); r1.addWidget(self._btn_clear_tiff)
+        gl.addLayout(r1)
+
+        self._tiff_label = QLabel("No raster loaded")
+        self._tiff_label.setWordWrap(True)
+        self._tiff_label.setStyleSheet("color:gray;font-size:10px;")
+        gl.addWidget(self._tiff_label)
+
+        epsg_row = QHBoxLayout()
+        epsg_row.addWidget(QLabel("CRS EPSG:"))
+        self._epsg_edit = QLineEdit(str(DEFAULT_EPSG))
+        self._epsg_edit.setMaximumWidth(70)
+        self._epsg_edit.setToolTip("EPSG code for the project coordinate system")
+        epsg_row.addWidget(self._epsg_edit)
+        epsg_row.addStretch()
+        gl.addLayout(epsg_row)
+
+        dpi_row = QHBoxLayout()
+        dpi_row.addWidget(QLabel("Raster DPI:"))
+        self._raster_dpi_spin = QSpinBox()
+        self._raster_dpi_spin.setRange(50, 600)
+        self._raster_dpi_spin.setSingleStep(50)
+        self._raster_dpi_spin.setValue(DEFAULT_RASTER_DPI)
+        self._raster_dpi_spin.setMaximumWidth(65)
+        self._raster_dpi_spin.setToolTip(
+            "Max raster resolution cap (DPI × figsize = max pixels sampled).\n"
+            "The raster re-reads at native/near-native detail as you zoom in;\n"
+            "this only caps memory/speed when zoomed out. Default ≈143 (2000 px).")
+        dpi_row.addWidget(self._raster_dpi_spin)
+        self._btn_apply_raster_dpi = QPushButton("Apply")
+        self._btn_apply_raster_dpi.setMaximumWidth(48)
+        dpi_row.addWidget(self._btn_apply_raster_dpi)
+        dpi_row.addStretch()
+        gl.addLayout(dpi_row)
+
+        r2 = QHBoxLayout()
+        self._btn_load_shp = QPushButton("Load Shapefile")
+        self._btn_clear_shp = QPushButton("Clear All")
+        self._btn_clear_shp.setMaximumWidth(60)
+        r2.addWidget(self._btn_load_shp); r2.addWidget(self._btn_clear_shp)
+        gl.addLayout(r2)
+
+        self._shp_label = QLabel("No shapefiles loaded")
+        self._shp_label.setWordWrap(True)
+        self._shp_label.setStyleSheet("color:gray;font-size:10px;")
+        gl.addWidget(self._shp_label)
+
+        snap_row = QHBoxLayout()
+        snap_row.addWidget(QLabel("Snap layer:"))
+        self._snap_combo = QComboBox()
+        self._snap_combo.addItem("(none)")
+        snap_row.addWidget(self._snap_combo)
+        gl.addLayout(snap_row)
+
+        self._btn_set_snap = QPushButton("Set as Snap Layer")
+        gl.addWidget(self._btn_set_snap)
+
+        lay.addWidget(gis)
+
+        # CSV group
+        csv = QGroupBox("Survey Points (CSV — comma delimited)")
+        cl = QVBoxLayout(csv)
+
+        self._btn_load_src = QPushButton("Load Source CSV")
+        cl.addWidget(self._btn_load_src)
+        self._src_csv_lbl = QLabel("No source CSV loaded")
+        self._src_csv_lbl.setWordWrap(True)
+        self._src_csv_lbl.setStyleSheet("color:gray;font-size:10px;")
+        cl.addWidget(self._src_csv_lbl)
+
+        self._btn_load_rec = QPushButton("Load Receiver CSV")
+        cl.addWidget(self._btn_load_rec)
+        self._rec_csv_lbl = QLabel("No receiver CSV loaded")
+        self._rec_csv_lbl.setWordWrap(True)
+        self._rec_csv_lbl.setStyleSheet("color:gray;font-size:10px;")
+        cl.addWidget(self._rec_csv_lbl)
+
+        lay.addWidget(csv)
+
+        # Display toggles
+        disp = QGroupBox("Display Toggles")
+        dl = QVBoxLayout(disp)
+        self._chk_src      = QCheckBox("Show Loaded Sources");   self._chk_src.setChecked(True)
+        self._chk_rec      = QCheckBox("Show Loaded Receivers"); self._chk_rec.setChecked(True)
+        self._chk_rast     = QCheckBox("Show Raster");           self._chk_rast.setChecked(True)
+        self._chk_vec      = QCheckBox("Show Vectors");          self._chk_vec.setChecked(True)
+        self._chk_bin_grid = QCheckBox("Show Bin Grid");         self._chk_bin_grid.setChecked(False)
+        for c in [self._chk_src, self._chk_rec, self._chk_rast, self._chk_vec, self._chk_bin_grid]:
+            dl.addWidget(c)
+        self._btn_fit = QPushButton("Fit View to Data")
+        dl.addWidget(self._btn_fit)
+        lay.addWidget(disp)
+
+        lay.addStretch()
+        return w
+
+    # ---------- Digitize Tab ----------
+
+    def _build_digitize_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        # Separate intervals for source and receiver
+        intv = QGroupBox("Line Interval Settings")
+        il = QVBoxLayout(intv)
+
+        sr = QHBoxLayout()
+        sr.addWidget(QLabel("Source Interval (m):"))
+        self._src_intv = QDoubleSpinBox()
+        self._src_intv.setRange(1.0, 10000.0)
+        self._src_intv.setValue(DEFAULT_SRC_INTERVAL)
+        self._src_intv.setSingleStep(1.0); self._src_intv.setDecimals(1)
+        self._src_intv.setToolTip("Spacing between generated source points along the digitized line")
+        sr.addWidget(self._src_intv)
+        il.addLayout(sr)
+
+        rr = QHBoxLayout()
+        rr.addWidget(QLabel("Receiver Interval (m):"))
+        self._rec_intv = QDoubleSpinBox()
+        self._rec_intv.setRange(1.0, 10000.0)
+        self._rec_intv.setValue(DEFAULT_REC_INTERVAL)
+        self._rec_intv.setSingleStep(1.0); self._rec_intv.setDecimals(1)
+        self._rec_intv.setToolTip("Spacing between generated receiver points along the digitized line")
+        rr.addWidget(self._rec_intv)
+        il.addLayout(rr)
+
+        lay.addWidget(intv)
+
+        # Snap settings
+        snap = QGroupBox("Snap Settings")
+        sl = QVBoxLayout(snap)
+        self._chk_snap = QCheckBox("Enable Snap to Road / Track")
+        sl.addWidget(self._chk_snap)
+        sd_row = QHBoxLayout()
+        sd_row.addWidget(QLabel("Max Snap Distance (m):"))
+        self._snap_dist = QDoubleSpinBox()
+        self._snap_dist.setRange(1.0, 5000.0)
+        self._snap_dist.setValue(DEFAULT_SNAP_DIST)
+        self._snap_dist.setSingleStep(10.0); self._snap_dist.setDecimals(1)
+        sd_row.addWidget(self._snap_dist)
+        sl.addLayout(sd_row)
+        self._chk_smooth = QCheckBox("Smooth free-hand line before spacing")
+        self._chk_smooth.setChecked(True)
+        self._chk_smooth.setToolTip(
+            "When snap is OFF, round sharp mouse-clicked corners before placing\n"
+            "points so the line follows a smooth curve. Ignored when snapping.")
+        sl.addWidget(self._chk_smooth)
+        lay.addWidget(snap)
+
+        # In-progress line
+        prog = QGroupBox("Current Line (in progress)")
+        pl = QVBoxLayout(prog)
+        self._vtx_lbl = QLabel("Vertices: 0")
+        pl.addWidget(self._vtx_lbl)
+        hint = QLabel("Left-click: add vertex  |  Right-click or double-click: finish")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:gray;font-size:9px;")
+        pl.addWidget(hint)
+        pr = QHBoxLayout()
+        self._btn_finish = QPushButton("Finish Line")
+        self._btn_cancel = QPushButton("Cancel")
+        pr.addWidget(self._btn_finish); pr.addWidget(self._btn_cancel)
+        pl.addLayout(pr)
+        lay.addWidget(prog)
+
+        # Digitized items list
+        lst = QGroupBox("Digitized Lines && Points")
+        ll = QVBoxLayout(lst)
+        self._lines_list = QListWidget()
+        self._lines_list.setMaximumHeight(180)
+        self._lines_list.setToolTip("Click to select  |  Double-click to delete")
+        ll.addWidget(self._lines_list)
+        del_row = QHBoxLayout()
+        self._btn_del_selected = QPushButton("Delete Selected")
+        self._btn_del_selected.setToolTip("Delete the selected line or point  [Del]")
+        self._btn_clear_all = QPushButton("Clear All")
+        self._btn_clear_all.setToolTip("Delete ALL digitized lines and arbitrary points")
+        del_row.addWidget(self._btn_del_selected)
+        del_row.addWidget(self._btn_clear_all)
+        ll.addLayout(del_row)
+        lay.addWidget(lst)
+
+        lay.addStretch()
+        return w
+
+    # ---------- Fold Tab ----------
+
+    def _build_fold_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        # Fold settings
+        fs = QGroupBox("Fold Settings")
+        fl = QVBoxLayout(fs)
+        br = QHBoxLayout()
+        br.addWidget(QLabel("Bin Size (m):"))
+        self._bin_spin = QDoubleSpinBox()
+        self._bin_spin.setRange(1.0, 500.0)
+        self._bin_spin.setValue(DEFAULT_BIN_SIZE)
+        self._bin_spin.setSingleStep(5.0); self._bin_spin.setDecimals(1)
+        br.addWidget(self._bin_spin)
+        fl.addLayout(br)
+        self._btn_calc = QPushButton("Calculate Fold Map")
+        fl.addWidget(self._btn_calc)
+        lay.addWidget(fs)
+
+        # Offset classification
+        oc = QGroupBox("Offset Classification")
+        ol = QVBoxLayout(oc)
+        self._rad_auto   = QRadioButton("Auto  (33rd / 66th percentile of all offsets)")
+        self._rad_manual = QRadioButton("Manual thresholds")
+        self._rad_auto.setChecked(True)
+        ol.addWidget(self._rad_auto)
+        ol.addWidget(self._rad_manual)
+
+        self._manual_w = QWidget()
+        ml = QVBoxLayout(self._manual_w)
+        ml.setContentsMargins(0, 0, 0, 0)
+        nr = QHBoxLayout()
+        nr.addWidget(QLabel("Near offset  <"))
+        self._near_spin = QDoubleSpinBox()
+        self._near_spin.setRange(1.0, 999999.0)
+        self._near_spin.setValue(2000.0); self._near_spin.setSingleStep(100.0)
+        nr.addWidget(self._near_spin); nr.addWidget(QLabel("m"))
+        ml.addLayout(nr)
+        fr = QHBoxLayout()
+        fr.addWidget(QLabel("Far offset min  >="))
+        self._far_spin = QDoubleSpinBox()
+        self._far_spin.setRange(1.0, 999999.0)
+        self._far_spin.setValue(4000.0); self._far_spin.setSingleStep(100.0)
+        fr.addWidget(self._far_spin); fr.addWidget(QLabel("m"))
+        ml.addLayout(fr)
+        fmr = QHBoxLayout()
+        fmr.addWidget(QLabel("Far offset max  <="))
+        self._far_max_spin = QDoubleSpinBox()
+        self._far_max_spin.setRange(1.0, 999999.0)
+        self._far_max_spin.setValue(6000.0); self._far_max_spin.setSingleStep(100.0)
+        fmr.addWidget(self._far_max_spin); fmr.addWidget(QLabel("m"))
+        ml.addLayout(fmr)
+        self._manual_w.setEnabled(False)
+        ol.addWidget(self._manual_w)
+
+        self._btn_apply_offset = QPushButton("Apply Offset Classification")
+        ol.addWidget(self._btn_apply_offset)
+        lay.addWidget(oc)
+
+        # Fold display
+        fd = QGroupBox("Fold Map Display")
+        fdl = QVBoxLayout(fd)
+
+        self._fold_tabs = QTabWidget()
+        self._fold_tabs.addTab(QWidget(), "Full Offset")
+        self._fold_tabs.addTab(QWidget(), "Near Offset")
+        self._fold_tabs.addTab(QWidget(), "Mid Offset")
+        self._fold_tabs.addTab(QWidget(), "Far Offset")
+        fdl.addWidget(self._fold_tabs)
+
+        vr = QHBoxLayout()
+        vr.addWidget(QLabel("Color scale max:"))
+        self._vmax_spin = QSpinBox()
+        self._vmax_spin.setRange(1, 9999); self._vmax_spin.setValue(100)
+        vr.addWidget(self._vmax_spin)
+        fdl.addLayout(vr)
+
+        sr2 = QHBoxLayout()
+        self._btn_show_fold = QPushButton("Show Fold")
+        self._btn_hide_fold = QPushButton("Hide Fold")
+        sr2.addWidget(self._btn_show_fold); sr2.addWidget(self._btn_hide_fold)
+        fdl.addLayout(sr2)
+
+        lay.addWidget(fd)
+        lay.addStretch()
+        return w
+
+    # ---------- Statistics Tab ----------
+
+    def _build_stats_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        self._stats_text = QTextEdit()
+        self._stats_text.setReadOnly(True)
+        self._stats_text.setFont(QFont("Courier New", 9))
+        lay.addWidget(self._stats_text)
+
+        self._btn_refresh = QPushButton("Refresh Statistics")
+        lay.addWidget(self._btn_refresh)
+
+        exp = QGroupBox("Export")
+        el = QVBoxLayout(exp)
+        self._btn_exp_src = QPushButton("Export Sources CSV")
+        self._btn_exp_rec = QPushButton("Export Receivers CSV")
+        el.addWidget(self._btn_exp_src); el.addWidget(self._btn_exp_rec)
+        lay.addWidget(exp)
+
+        lay.addStretch()
+        return w
+
+    # ---------- Fold Map I/O Tab ----------
+
+    def _build_foldmap_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        # ---- Export group ----
+        eg = QGroupBox("Export Current Fold")
+        el = QVBoxLayout(eg)
+        er = QHBoxLayout()
+        er.addWidget(QLabel("Type:"))
+        self._export_fold_combo = QComboBox()
+        self._export_fold_combo.addItems(["Full Offset", "Near Offset", "Mid Offset", "Far Offset"])
+        er.addWidget(self._export_fold_combo)
+        el.addLayout(er)
+        self._btn_export_fold = QPushButton("Export Fold Map (CSV)")
+        el.addWidget(self._btn_export_fold)
+        lay.addWidget(eg)
+
+        # ---- Load group ----
+        lg = QGroupBox("Load Fold Maps")
+        ll = QVBoxLayout(lg)
+
+        la_row = QHBoxLayout()
+        self._btn_load_fold_A = QPushButton("Load Map A")
+        la_row.addWidget(self._btn_load_fold_A)
+        self._lbl_fold_A = QLabel("(none)")
+        self._lbl_fold_A.setWordWrap(True)
+        self._lbl_fold_A.setStyleSheet("color: grey; font-size: 9px;")
+        la_row.addWidget(self._lbl_fold_A, 1)
+        ll.addLayout(la_row)
+
+        lb_row = QHBoxLayout()
+        self._btn_load_fold_B = QPushButton("Load Map B")
+        lb_row.addWidget(self._btn_load_fold_B)
+        self._lbl_fold_B = QLabel("(none)")
+        self._lbl_fold_B.setWordWrap(True)
+        self._lbl_fold_B.setStyleSheet("color: grey; font-size: 9px;")
+        lb_row.addWidget(self._lbl_fold_B, 1)
+        ll.addLayout(lb_row)
+
+        self._btn_stack_folds = QPushButton("Stack A + B")
+        ll.addWidget(self._btn_stack_folds)
+        lay.addWidget(lg)
+
+        # ---- Display group ----
+        dg = QGroupBox("Display Source")
+        dl = QVBoxLayout(dg)
+        self._rad_src_survey   = QRadioButton("Survey Fold (calculated)")
+        self._rad_src_A        = QRadioButton("Map A")
+        self._rad_src_B        = QRadioButton("Map B")
+        self._rad_src_stacked  = QRadioButton("Stacked A + B")
+        self._rad_src_survey.setChecked(True)
+        for rb in [self._rad_src_survey, self._rad_src_A,
+                   self._rad_src_B, self._rad_src_stacked]:
+            dl.addWidget(rb)
+
+        disp_row = QHBoxLayout()
+        self._btn_show_fold2 = QPushButton("Show Fold")
+        self._btn_hide_fold2 = QPushButton("Hide Fold")
+        disp_row.addWidget(self._btn_show_fold2)
+        disp_row.addWidget(self._btn_hide_fold2)
+        dl.addLayout(disp_row)
+        lay.addWidget(dg)
+
+        lay.addStretch()
+        return w
+
+    # ----------------------------------------------------------
+    # SIGNAL CONNECTIONS
+    # ----------------------------------------------------------
+
+    def _connect_signals(self):
+        # Toolbar modes
+        self._act_pan.triggered.connect(      lambda: self.on_mode_changed('pan'))
+        self._act_src_line.triggered.connect( lambda: self.on_mode_changed('source_line'))
+        self._act_rec_line.triggered.connect( lambda: self.on_mode_changed('receiver_line'))
+        self._act_src_pt.triggered.connect(   lambda: self.on_mode_changed('source_point'))
+        self._act_rec_pt.triggered.connect(   lambda: self.on_mode_changed('receiver_point'))
+        self._act_del_pt.triggered.connect(   lambda: self.on_mode_changed('delete_point'))
+        self._act_undo.triggered.connect(     self.on_undo_vertex)
+        self._act_del_last.triggered.connect( self.on_delete_last_line)
+
+        # Canvas signals
+        self.canvas.point_added.connect(           self.on_point_added)
+        self.canvas.line_finished.connect(         self.on_line_finished)
+        self.canvas.arb_point_placed.connect(      self.on_arb_point_placed)
+        self.canvas.mouse_moved.connect(           self._on_mouse_moved)
+        self.canvas.point_delete_requested.connect(self.on_delete_point_at)
+
+        # Files tab
+        self._btn_load_tiff.clicked.connect(       self.on_load_geotiff)
+        self._btn_clear_tiff.clicked.connect(      self.on_clear_tiff)
+        self._btn_apply_raster_dpi.clicked.connect(self.on_apply_raster_dpi)
+        self._btn_load_shp.clicked.connect(   self.on_load_shapefile)
+        self._btn_clear_shp.clicked.connect(  self.on_clear_shapefiles)
+        self._btn_set_snap.clicked.connect(   self.on_set_snap_layer)
+        self._btn_load_src.clicked.connect(   self.on_load_source_csv)
+        self._btn_load_rec.clicked.connect(   self.on_load_receiver_csv)
+        self._btn_fit.clicked.connect(        self.on_fit_view)
+        self._chk_src.toggled.connect(        self._on_display_toggle)
+        self._chk_rec.toggled.connect(        self._on_display_toggle)
+        self._chk_rast.toggled.connect(       self._on_display_toggle)
+        self._chk_vec.toggled.connect(        self._on_display_toggle)
+
+        # Navigation toolbar
+        self._act_zoom_full.triggered.connect(self.on_zoom_out_full)
+        self._act_zoom_out.triggered.connect( self.on_zoom_out_step)
+        self._act_set_home.triggered.connect( self.on_set_home)
+        self._act_go_home.triggered.connect(  self.on_go_home)
+
+        # Bin grid — toolbar and sidebar checkbox kept in sync
+        self._act_bin_grid.toggled.connect(   self.on_bin_grid_toggled)
+        self._chk_bin_grid.toggled.connect(   self.on_bin_grid_toggled)
+
+        # Digitize tab
+        self._btn_finish.clicked.connect(         self.on_line_finished)
+        self._btn_cancel.clicked.connect(          self.on_cancel_line)
+        self._btn_del_selected.clicked.connect(    self.on_delete_selected_item)
+        self._btn_clear_all.clicked.connect(       self.on_clear_all)
+        self._lines_list.itemDoubleClicked.connect(self._on_list_double_clicked)
+
+        # Fold tab
+        self._btn_calc.clicked.connect(           self.on_calculate_fold)
+        self._rad_manual.toggled.connect(
+            lambda checked: self._manual_w.setEnabled(checked))
+        self._btn_apply_offset.clicked.connect(   self.on_apply_offset)
+        self._fold_tabs.currentChanged.connect(   self.on_fold_tab_changed)
+        self._btn_show_fold.clicked.connect(      lambda: self._set_fold_visible(True))
+        self._btn_hide_fold.clicked.connect(      lambda: self._set_fold_visible(False))
+        self._vmax_spin.valueChanged.connect(     self._on_vmax_changed)
+
+        # Statistics tab
+        self._btn_refresh.clicked.connect(    self._update_statistics)
+        self._btn_exp_src.clicked.connect(    self.on_export_sources)
+        self._btn_exp_rec.clicked.connect(    self.on_export_receivers)
+
+        # Fold Map I/O tab
+        self._btn_export_fold.clicked.connect(  self.on_export_fold_map)
+        self._btn_load_fold_A.clicked.connect(  self.on_load_fold_A)
+        self._btn_load_fold_B.clicked.connect(  self.on_load_fold_B)
+        self._btn_stack_folds.clicked.connect(  self.on_stack_folds)
+        self._btn_show_fold2.clicked.connect(   lambda: self._set_fold_visible(True))
+        self._btn_hide_fold2.clicked.connect(   lambda: self._set_fold_visible(False))
+        for rb in [self._rad_src_survey, self._rad_src_A,
+                   self._rad_src_B, self._rad_src_stacked]:
+            rb.toggled.connect(self.on_fold_source_changed)
+
+    # ----------------------------------------------------------
+    # MODE MANAGEMENT
+    # ----------------------------------------------------------
+
+    _MODE_NAMES = {
+        'pan':            'Pan / Select',
+        'source_line':    'Add Source Line  (right-click to finish)',
+        'receiver_line':  'Add Receiver Line  (right-click to finish)',
+        'source_point':   'Add Source Point  (each click places one point)',
+        'receiver_point': 'Add Receiver Point  (each click places one point)',
+        'delete_point':   'Delete Point  (click any point to remove it)',
+    }
+
+    def on_mode_changed(self, mode: str):
+        # Offer to finish in-progress line before switching
+        if self.canvas.mode in ('source_line', 'receiver_line'):
+            if len(self.canvas.temp_vertices) >= 2:
+                reply = QMessageBox.question(
+                    self, "In-Progress Line",
+                    "Finish the current in-progress line?",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel
+                )
+                if reply == QMessageBox.Cancel:
+                    # Restore toolbar button
+                    old = self.canvas.mode
+                    btn = {
+                        'source_line': self._act_src_line,
+                        'receiver_line': self._act_rec_line,
+                    }.get(old)
+                    if btn:
+                        btn.setChecked(True)
+                    return
+                if reply == QMessageBox.Yes:
+                    self.on_line_finished()
+                else:
+                    self.canvas.temp_vertices.clear()
+                    self.canvas._clear_temp_drawing()
+                    self.canvas.draw_idle()
+
+        self.canvas.set_mode(mode)
+        self._status_lbl.setText(f"Mode: {self._MODE_NAMES.get(mode, mode)}")
+        self._vtx_lbl.setText("Vertices: 0")
+        # Provide canvas with data reference for delete-mode hover highlighting
+        self.canvas._hover_data = self.data if mode == 'delete_point' else None
+
+    # ----------------------------------------------------------
+    # CANVAS SLOTS
+    # ----------------------------------------------------------
+
+    def on_point_added(self, x: float, y: float):
+        n = len(self.canvas.temp_vertices)
+        self._vtx_lbl.setText(f"Vertices: {n}")
+        self._status_lbl.setText(
+            f"Vertex {n} added at ({x:.1f}, {y:.1f})  |  Right-click or double-click to finish")
+
+    def on_line_finished(self):
+        vertices = self.canvas.temp_vertices.copy()
+        if len(vertices) < 2:
+            if len(vertices) == 1:
+                QMessageBox.information(self, "Info",
+                                        "Need at least 2 vertices to create a line.\n"
+                                        "For a single point, use +SrcPt / +RecPt mode.")
+            return
+
+        mode = self.canvas.mode
+        if mode not in ('source_line', 'receiver_line'):
+            return
+
+        is_src = (mode == 'source_line')
+
+        # Read settings
+        interval = self._src_intv.value() if is_src else self._rec_intv.value()
+        snap_on = self._chk_snap.isChecked()
+        smooth_on = self._chk_smooth.isChecked()
+        max_dist = self._snap_dist.value()
+
+        # Starting SP number
+        if is_src:
+            n = len(self.data.source_lines)
+            start_sp = 1000 * (n + 1) + 1
+            line_id = n + 1
+        else:
+            n = len(self.data.receiver_lines)
+            start_sp = 5000 + 1000 * n + 1
+            line_id = n + 1
+
+        # Generate points. Spacing is always measured ALONG the final path so
+        # every interval comes out at the set distance (e.g. 25 m).
+        snapped = False
+        if snap_on and self.data.snap_tree is not None:
+            # ROAD: snap the whole traced path onto the shapefile first, then
+            # re-space at the interval along the snapped path. Snapping only
+            # the interval points (the old behaviour) measured spacing along
+            # the drawn sketch, not the road, which distorted it badly.
+            fine = densify_polyline(vertices, step=min(5.0, interval / 5.0))
+            fine_df = pd.DataFrame(fine, columns=['x', 'y'])
+            fine_df = snap_points_to_road(fine_df, self.data.snap_tree,
+                                          self.data.snap_coords, max_dist)
+            path = _dedupe_consecutive(fine_df[['x', 'y']].values).tolist()
+            pts = interpolate_points_along_line(path, interval, start_sp)
+            snapped = True
+        else:
+            # NON-ROAD: optionally smooth the hand-drawn line, then re-space.
+            verts = smooth_polyline(vertices) if smooth_on else vertices
+            pts = interpolate_points_along_line(verts, interval, start_sp)
+            if snap_on and self.data.snap_tree is None:
+                self._status_lbl.setText(
+                    "Warning: Snap enabled but no snap layer is set (Files tab)")
+
+        if len(pts) == 0:
+            QMessageBox.warning(self, "Warning", "Could not generate points from line.")
+            return
+        pts['line_id'] = line_id
+
+        color = (SRC_LINE_COLORS[n % len(SRC_LINE_COLORS)] if is_src
+                 else REC_LINE_COLORS[n % len(REC_LINE_COLORS)])
+        label = f"SrcLine {line_id}" if is_src else f"RecLine {line_id}"
+
+        sl = SurveyLine(line_id=line_id,
+                        line_type='source' if is_src else 'receiver',
+                        label=label,
+                        vertices=vertices,
+                        points_df=pts,
+                        interval=interval,
+                        snapped=snapped,
+                        color=color)
+
+        if is_src:
+            self.data.source_lines.append(sl)
+        else:
+            self.data.receiver_lines.append(sl)
+
+        self.canvas.temp_vertices.clear()
+        self.canvas._clear_temp_drawing()
+        self.canvas.redraw_all(self.data)
+        self._update_lines_list()
+        self._update_statistics()
+
+        snap_str = "snapped" if snapped else "no snap"
+        self._status_lbl.setText(
+            f"{label} added — {len(pts)} pts @ {interval:.1f} m  ({snap_str})")
+        self._vtx_lbl.setText("Vertices: 0")
+
+    def on_cancel_line(self):
+        self.canvas.temp_vertices.clear()
+        self.canvas._clear_temp_drawing()
+        self.canvas.draw_idle()
+        self._vtx_lbl.setText("Vertices: 0")
+        self._status_lbl.setText("Line cancelled")
+
+    def on_arb_point_placed(self, x: float, y: float):
+        mode = self.canvas.mode
+        is_src = (mode == 'source_point')
+        snap_on = self._chk_snap.isChecked()
+        max_dist = self._snap_dist.value()
+
+        if snap_on:
+            if self.data.snap_tree is not None:
+                x, y = snap_single_point(x, y, self.data.snap_tree,
+                                          self.data.snap_coords, max_dist)
+            else:
+                self._status_lbl.setText(
+                    "Warning: Snap enabled but no snap layer is set (Files tab)")
+
+        if is_src:
+            sp = self.data.next_src_sp()
+            row = pd.DataFrame([{'pt_id': sp, 'sp': sp, 'x': x, 'y': y, 'z': 0.0}])
+            self.data.source_arb_pts = pd.concat(
+                [self.data.source_arb_pts, row], ignore_index=True)
+            label = f"SrcPt SP={sp}"
+        else:
+            sp = self.data.next_rec_sp()
+            row = pd.DataFrame([{'pt_id': sp, 'sp': sp, 'x': x, 'y': y, 'z': 0.0}])
+            self.data.receiver_arb_pts = pd.concat(
+                [self.data.receiver_arb_pts, row], ignore_index=True)
+            label = f"RecPt SP={sp}"
+
+        self.canvas.redraw_all(self.data)
+        self._update_lines_list()
+        self._update_statistics()
+        self._status_lbl.setText(f"{label} placed at ({x:.1f}, {y:.1f})")
+
+    def on_delete_point_at(self, mx: float, my: float):
+        """Remove the nearest survey point within click tolerance.
+
+        Covers: loaded CSV sources/receivers, arbitrary placed points,
+        and individual points within digitized lines.
+        """
+        tol = self.canvas._px_to_data(10)
+        result = _find_nearest_point(mx, my, self.data, tol)
+
+        if result is None:
+            self._status_lbl.setText("No point within click tolerance")
+            return
+
+        col = result['collection']
+        sp  = result['sp']
+        idx = result['df_index']
+
+        if col == 'loaded_src':
+            self.data.loaded_sources = (
+                self.data.loaded_sources.drop(index=idx).reset_index(drop=True))
+            n = len(self.data.loaded_sources)
+            self._src_csv_lbl.setText(
+                re.sub(r'\(\d+ pts\)', f'({n} pts)', self._src_csv_lbl.text()))
+            msg = f"Loaded source SP={sp} removed  ({n} remaining)"
+
+        elif col == 'loaded_rec':
+            self.data.loaded_receivers = (
+                self.data.loaded_receivers.drop(index=idx).reset_index(drop=True))
+            n = len(self.data.loaded_receivers)
+            self._rec_csv_lbl.setText(
+                re.sub(r'\(\d+ pts\)', f'({n} pts)', self._rec_csv_lbl.text()))
+            msg = f"Loaded receiver SP={sp} removed  ({n} remaining)"
+
+        elif col == 'arb_src':
+            self.data.source_arb_pts = (
+                self.data.source_arb_pts[self.data.source_arb_pts['sp'] != sp]
+                .reset_index(drop=True))
+            msg = f"Arbitrary source SP={sp} removed"
+
+        elif col == 'arb_rec':
+            self.data.receiver_arb_pts = (
+                self.data.receiver_arb_pts[self.data.receiver_arb_pts['sp'] != sp]
+                .reset_index(drop=True))
+            msg = f"Arbitrary receiver SP={sp} removed"
+
+        elif col == 'line_src':
+            lo = result['line_obj']
+            lo.points_df = lo.points_df.drop(index=idx).reset_index(drop=True)
+            msg = f"Source line '{lo.label}' point SP={sp} removed  ({len(lo.points_df)} remain)"
+
+        elif col == 'line_rec':
+            lo = result['line_obj']
+            lo.points_df = lo.points_df.drop(index=idx).reset_index(drop=True)
+            msg = f"Receiver line '{lo.label}' point SP={sp} removed  ({len(lo.points_df)} remain)"
+
+        else:
+            return
+
+        self.canvas._clear_hover_marker()
+        self.canvas.redraw_all(self.data)
+        self._update_lines_list()
+        self._update_statistics()
+        self._status_lbl.setText(msg)
+
+    def on_undo_vertex(self):
+        if self.canvas.temp_vertices:
+            self.canvas.temp_vertices.pop()
+            self.canvas._update_temp_drawing()
+            n = len(self.canvas.temp_vertices)
+            self._vtx_lbl.setText(f"Vertices: {n}")
+
+    def on_delete_last_line(self):
+        # If something is selected in the list, delete that item instead
+        if self._lines_list.currentRow() >= 0:
+            self.on_delete_selected_item()
+            return
+        if self.data.receiver_lines:
+            removed = self.data.receiver_lines.pop()
+        elif self.data.source_lines:
+            removed = self.data.source_lines.pop()
+        else:
+            return
+        self.canvas.redraw_all(self.data)
+        self._update_lines_list()
+        self._update_statistics()
+        self._status_lbl.setText(f"Deleted: {removed.label}")
+
+    def on_clear_all(self):
+        reply = QMessageBox.question(self, "Clear All",
+                                     "Delete ALL digitized lines and arbitrary points?",
+                                     QMessageBox.Yes | QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self.data.source_lines.clear()
+            self.data.receiver_lines.clear()
+            _c = ['pt_id', 'sp', 'x', 'y', 'z']
+            self.data.source_arb_pts = pd.DataFrame(columns=_c)
+            self.data.receiver_arb_pts = pd.DataFrame(columns=_c)
+            self.canvas.redraw_all(self.data)
+            self._update_lines_list()
+            self._update_statistics()
+
+    def _on_mouse_moved(self, x: float, y: float):
+        self._coord_lbl.setText(f"X: {x:.1f}  Y: {y:.1f}")
+
+    # ----------------------------------------------------------
+    # FILE SLOTS
+    # ----------------------------------------------------------
+
+    def on_load_geotiff(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load GeoTIFF", "", "GeoTIFF (*.tif *.tiff);;All Files (*)")
+        if not path:
+            return
+        try:
+            ds = rasterio.open(path)
+            self.data.raster_dataset = ds
+            self._raster_path = path
+            if ds.crs is not None:
+                epsg = ds.crs.to_epsg()
+                if epsg:
+                    self.data.raster_epsg = epsg
+                    self._epsg_edit.setText(str(epsg))
+            self._tiff_label.setText(os.path.basename(path))
+            self._tiff_label.setStyleSheet("color:green;font-size:10px;")
+            self.canvas.redraw_all(self.data)
+            self.canvas.fit_to_data(self.data)
+            self._status_lbl.setText(f"Raster loaded: {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to load GeoTIFF:\n{e}")
+
+    def on_clear_tiff(self):
+        if self.data.raster_dataset:
+            self.data.raster_dataset.close()
+        self.data.raster_dataset = None
+        self._raster_path = None
+        self._tiff_label.setText("No raster loaded")
+        self._tiff_label.setStyleSheet("color:gray;font-size:10px;")
+        self.canvas.redraw_all(self.data)
+
+    def on_apply_raster_dpi(self):
+        self.canvas._raster_dpi = self._raster_dpi_spin.value()
+        if self.data.raster_dataset is not None:
+            self.canvas.redraw_all(self.data)
+
+    def on_load_shapefile(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Shapefile", "", "Shapefile (*.shp);;All Files (*)")
+        if not path:
+            return
+        try:
+            # Try encodings in order; many Japanese/legacy shapefiles use cp932 or latin-1
+            _encodings = ['utf-8', 'cp932', 'shift_jis', 'latin-1', 'cp1252']
+            gdf = None
+            last_err = None
+            for enc in _encodings:
+                try:
+                    gdf = gpd.read_file(path, encoding=enc)
+                    break
+                except (UnicodeDecodeError, UnicodeError):
+                    last_err = enc
+                    continue
+            if gdf is None:
+                raise UnicodeDecodeError(
+                    last_err, b'', 0, 1,
+                    f"Could not decode shapefile with any of: {_encodings}")
+            target = int(self._epsg_edit.text()) if self._epsg_edit.text().isdigit() else DEFAULT_EPSG
+            if gdf.crs is None:
+                gdf = gdf.set_crs(epsg=target)
+            elif gdf.crs.to_epsg() != target:
+                gdf = gdf.to_crs(epsg=target)
+
+            name = os.path.basename(path)
+            self.data.vector_layers.append({'name': name, 'gdf': gdf})
+            self._shapefile_paths.append(path)
+            self._snap_combo.addItem(name)
+            names = ", ".join(l['name'] for l in self.data.vector_layers)
+            self._shp_label.setText(names)
+            self._shp_label.setStyleSheet("color:green;font-size:10px;")
+            self.canvas.redraw_all(self.data)
+            self._status_lbl.setText(f"Shapefile loaded: {name}  ({len(gdf)} features)")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to load shapefile:\n{e}")
+
+    def on_clear_shapefiles(self):
+        self.data.vector_layers.clear()
+        self._shapefile_paths.clear()
+        self.data.snap_gdf = None
+        self.data.snap_tree = None
+        self.data.snap_coords = None
+        self._snap_combo.clear()
+        self._snap_combo.addItem("(none)")
+        self._shp_label.setText("No shapefiles loaded")
+        self._shp_label.setStyleSheet("color:gray;font-size:10px;")
+        self.canvas.redraw_all(self.data)
+
+    def on_set_snap_layer(self):
+        idx = self._snap_combo.currentIndex()
+        name = self._snap_combo.currentText()
+        if name == "(none)" or not self.data.vector_layers:
+            self.data.snap_gdf = None
+            self.data.snap_tree = None
+            self.data.snap_coords = None
+            self._status_lbl.setText("Snap layer cleared")
+            return
+        layer_idx = idx - 1  # offset for "(none)" at index 0
+        if 0 <= layer_idx < len(self.data.vector_layers):
+            gdf = self.data.vector_layers[layer_idx]['gdf']
+            self.data.snap_gdf = gdf
+            tree, coords = build_snap_tree(gdf)
+            self.data.snap_tree = tree
+            self.data.snap_coords = coords
+            n_v = len(coords) if coords is not None else 0
+            self._status_lbl.setText(f"Snap layer: {name}  ({n_v} snap points indexed @ 5 m spacing)")
+            self.canvas.redraw_all(self.data)
+
+    def _load_csv_points(self, path: str) -> pd.DataFrame:
+        """Load comma-delimited CSV. Required columns: X, Y. Optional: Z, SP."""
+        df = pd.read_csv(path, sep=',')
+        # Normalize column names to uppercase, stripped
+        df.columns = [c.strip().upper() for c in df.columns]
+        cols = list(df.columns)
+
+        x_col = next((c for c in cols if c == 'X'), None)
+        y_col = next((c for c in cols if c == 'Y'), None)
+        if x_col is None or y_col is None:
+            raise ValueError(
+                f"Required columns X and/or Y not found.\n"
+                f"Found columns: {cols}\n"
+                f"Ensure CSV uses comma delimiter with X, Y, Z, SP headers.")
+
+        z_col = next((c for c in cols if c == 'Z'), None)
+        # SP: check in priority order
+        sp_col = next((c for c in ['SP', 'SHOTPOINT', 'RECNO'] if c in cols), None)
+
+        result = pd.DataFrame()
+        result['x'] = pd.to_numeric(df[x_col], errors='coerce')
+        result['y'] = pd.to_numeric(df[y_col], errors='coerce')
+        result['z'] = pd.to_numeric(df[z_col], errors='coerce') if z_col else 0.0
+        if sp_col:
+            result['sp'] = pd.to_numeric(df[sp_col], errors='coerce').fillna(0).astype(int)
+        else:
+            result['sp'] = range(1, len(df) + 1)
+
+        result = result.dropna(subset=['x', 'y']).reset_index(drop=True)
+        return result
+
+    def on_load_source_csv(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Source CSV", "", "CSV (*.csv *.txt);;All Files (*)")
+        if not path:
+            return
+        try:
+            df = self._load_csv_points(path)
+            self.data.loaded_sources = df
+            self._src_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
+            self._src_csv_lbl.setStyleSheet("color:green;font-size:10px;")
+            self.canvas.redraw_all(self.data)
+            self.canvas.fit_to_data(self.data)
+            self._update_statistics()
+            self._status_lbl.setText(
+                f"Source CSV loaded: {len(df)} points from {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to load source CSV:\n{e}")
+
+    def on_load_receiver_csv(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Receiver CSV", "", "CSV (*.csv *.txt);;All Files (*)")
+        if not path:
+            return
+        try:
+            df = self._load_csv_points(path)
+            self.data.loaded_receivers = df
+            self._rec_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
+            self._rec_csv_lbl.setStyleSheet("color:green;font-size:10px;")
+            self.canvas.redraw_all(self.data)
+            self.canvas.fit_to_data(self.data)
+            self._update_statistics()
+            self._status_lbl.setText(
+                f"Receiver CSV loaded: {len(df)} points from {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to load receiver CSV:\n{e}")
+
+    def on_fit_view(self):
+        self.canvas.fit_to_data(self.data)
+        self.canvas.redraw_all(self.data)
+
+    def on_zoom_out_full(self):
+        self.canvas.fit_to_data(self.data)
+        self.canvas.redraw_all(self.data)
+        self._status_lbl.setText("View fitted to all data")
+
+    def on_zoom_out_step(self):
+        self.canvas.zoom_out_step(factor=1.30)
+        self._status_lbl.setText("Zoomed out")
+
+    def on_set_home(self):
+        self.canvas.set_home()
+        self._status_lbl.setText("Home extent saved")
+
+    def on_go_home(self):
+        if self.canvas._home_xlim is None:
+            self._status_lbl.setText("No Home extent set — use 'Set Home' first")
+            return
+        self.canvas.go_home()
+        self._status_lbl.setText("Restored Home extent")
+
+    def on_bin_grid_toggled(self, checked: bool):
+        # Prevent recursive signal loops while syncing the two controls
+        self._act_bin_grid.blockSignals(True)
+        self._chk_bin_grid.blockSignals(True)
+        self._act_bin_grid.setChecked(checked)
+        self._chk_bin_grid.setChecked(checked)
+        self._act_bin_grid.blockSignals(False)
+        self._chk_bin_grid.blockSignals(False)
+        self.canvas._show_bin_grid = checked
+        self.canvas.redraw_all(self.data)
+        self._status_lbl.setText("Bin grid " + ("shown" if checked else "hidden"))
+
+    def _on_display_toggle(self):
+        self.canvas._show_sources   = self._chk_src.isChecked()
+        self.canvas._show_receivers = self._chk_rec.isChecked()
+        self.canvas._show_raster    = self._chk_rast.isChecked()
+        self.canvas._show_vectors   = self._chk_vec.isChecked()
+        self.canvas.redraw_all(self.data)
+
+    # ----------------------------------------------------------
+    # FOLD SLOTS
+    # ----------------------------------------------------------
+
+    def on_calculate_fold(self):
+        src_all = self.data.all_source_points()
+        rec_all = self.data.all_receiver_points()
+
+        if len(src_all) == 0 or len(rec_all) == 0:
+            QMessageBox.warning(self, "Warning",
+                                "Need at least one source AND one receiver point.\n"
+                                "Load CSVs or digitize lines first.")
+            return
+
+        bin_size = self._bin_spin.value()
+        self.data.fold_bin_size = bin_size
+        src_xy = src_all[['x', 'y']].values.astype(np.float64)
+        rec_xy = rec_all[['x', 'y']].values.astype(np.float64)
+        n_pairs = len(src_xy) * len(rec_xy)
+
+        self._status_lbl.setText(
+            f"Calculating fold map…  "
+            f"({len(src_xy)} src × {len(rec_xy)} rec = {n_pairs:,} pairs,  bin={bin_size:.0f} m)")
+        QApplication.processEvents()
+
+        try:
+            fold, x_edges, y_edges = calculate_fold_map(src_xy, rec_xy, bin_size)
+            self.data.fold_full = fold
+            self.data.fold_x_edges = x_edges
+            self.data.fold_y_edges = y_edges
+
+            # Also compute offset maps immediately
+            self._recalc_offset_folds(src_xy, rec_xy)
+            self._update_statistics()
+
+            self.canvas._show_fold = True
+            self.canvas._fold_type = 'full'
+            self.canvas._fold_vmax = self._vmax_spin.value()
+            self.canvas.redraw_all(self.data)
+            self._fold_tabs.setCurrentIndex(0)
+
+            max_fold = int(fold.max()) if fold is not None else 0
+            if self.data.offset_thresholds:
+                near, far, fmax = self.data.offset_thresholds
+                self._status_lbl.setText(
+                    f"Fold done. Bin={bin_size:.0f}m  Max fold={max_fold}  "
+                    f"Near<{near:.0f}m  Far {far:.0f}–{fmax:.0f}m")
+            else:
+                self._status_lbl.setText(
+                    f"Fold calculated. Bin={bin_size:.0f}m  Max fold={max_fold}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Fold calculation failed:\n{e}")
+
+    def _recalc_offset_folds(self, src_xy=None, rec_xy=None,
+                              mode='auto', near_t=None, far_t=None, far_max_t=None):
+        if src_xy is None:
+            src_all = self.data.all_source_points()
+            rec_all = self.data.all_receiver_points()
+            if len(src_all) == 0 or len(rec_all) == 0:
+                return
+            src_xy = src_all[['x', 'y']].values.astype(np.float64)
+            rec_xy = rec_all[['x', 'y']].values.astype(np.float64)
+        if self.data.fold_x_edges is None:
+            return
+        fn, fm, ff, nmax, fmin, fmax = calculate_offset_fold_maps(
+            src_xy, rec_xy,
+            self.data.fold_x_edges, self.data.fold_y_edges,
+            mode=mode, near_threshold=near_t, far_threshold=far_t, far_max=far_max_t)
+        self.data.fold_near = fn
+        self.data.fold_mid  = fm
+        self.data.fold_far  = ff
+        self.data.offset_thresholds = (nmax, fmin, fmax)
+
+    def on_apply_offset(self):
+        if self.data.fold_full is None:
+            QMessageBox.warning(self, "Warning",
+                                "Calculate the fold map first.")
+            return
+        mode = 'manual' if self._rad_manual.isChecked() else 'auto'
+        near_t, far_t, far_max_t = None, None, None
+        if mode == 'manual':
+            near_t    = self._near_spin.value()
+            far_t     = self._far_spin.value()
+            far_max_t = self._far_max_spin.value()
+            if near_t >= far_t:
+                QMessageBox.warning(self, "Warning",
+                                    "Near threshold must be less than Far threshold.")
+                return
+            if far_t >= far_max_t:
+                QMessageBox.warning(self, "Warning",
+                                    "Far threshold min must be less than Far threshold max.")
+                return
+        self._recalc_offset_folds(mode=mode, near_t=near_t, far_t=far_t, far_max_t=far_max_t)
+        self._update_statistics()
+        if self.data.offset_thresholds:
+            n, f, fmax = self.data.offset_thresholds
+            self._near_spin.setValue(n)
+            self._far_spin.setValue(f)
+            self._far_max_spin.setValue(fmax)
+            self._status_lbl.setText(
+                f"Offset classes: Near < {n:.0f} m  |  Mid {n:.0f}–{f:.0f} m  |  Far {f:.0f}–{fmax:.0f} m")
+        self.canvas.redraw_all(self.data)
+
+    def on_fold_tab_changed(self, index: int):
+        types = ['full', 'near', 'mid', 'far']
+        if index < len(types):
+            self.canvas._fold_type = types[index]
+            if self.canvas._show_fold:
+                self.canvas.redraw_all(self.data)
+
+    def _set_fold_visible(self, show: bool):
+        self.canvas._show_fold = show
+        self.canvas.redraw_all(self.data)
+
+    def _on_vmax_changed(self, val: int):
+        self.canvas._fold_vmax = val
+        if self.canvas._show_fold:
+            self.canvas.redraw_all(self.data)
+
+    # ----------------------------------------------------------
+    # FOLD MAP I/O SLOTS
+    # ----------------------------------------------------------
+
+    def on_export_fold_map(self):
+        """Export the current survey fold map (selected type) to a CSV file."""
+        type_map = {0: 'full', 1: 'near', 2: 'mid', 3: 'far'}
+        fold_type = type_map.get(self._export_fold_combo.currentIndex(), 'full')
+
+        arr_map = {
+            'full': self.data.fold_full,
+            'near': self.data.fold_near,
+            'mid':  self.data.fold_mid,
+            'far':  self.data.fold_far,
+        }
+        fold_arr = arr_map[fold_type]
+
+        if (fold_arr is None or self.data.fold_x_edges is None
+                or self.data.fold_y_edges is None):
+            QMessageBox.warning(self, "Warning",
+                                "No fold map to export. Calculate the fold map first.")
+            return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Fold Map CSV", f"fold_{fold_type}.csv",
+            "CSV Files (*.csv)")
+        if not path:
+            return
+        try:
+            export_fold_to_csv(fold_arr, self.data.fold_x_edges,
+                               self.data.fold_y_edges, path)
+            self._status_lbl.setText(f"Fold map exported: {path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Export Error", str(e))
+
+    def _load_fold_map(self) -> Optional[tuple]:
+        """Open a file dialog and load a fold map CSV. Returns (map_dict, path) or None."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Fold Map CSV", "", "CSV Files (*.csv);;All Files (*)")
+        if not path:
+            return None
+        try:
+            fm = load_fold_from_csv(path)
+            return fm, path
+        except Exception as e:
+            QMessageBox.critical(self, "Load Error", str(e))
+            return None
+
+    def on_load_fold_A(self):
+        result = self._load_fold_map()
+        if result is None:
+            return
+        fm, path = result
+        self.data.fold_map_A = fm
+        self._lbl_fold_A.setText(path.split('/')[-1].split('\\')[-1])
+        shape = fm['fold'].shape
+        self._status_lbl.setText(
+            f"Map A loaded: {path}  ({shape[1]}×{shape[0]} bins)")
+
+    def on_load_fold_B(self):
+        result = self._load_fold_map()
+        if result is None:
+            return
+        fm, path = result
+        self.data.fold_map_B = fm
+        self._lbl_fold_B.setText(path.split('/')[-1].split('\\')[-1])
+        shape = fm['fold'].shape
+        self._status_lbl.setText(
+            f"Map B loaded: {path}  ({shape[1]}×{shape[0]} bins)")
+
+    def on_stack_folds(self):
+        if self.data.fold_map_A is None or self.data.fold_map_B is None:
+            QMessageBox.warning(self, "Warning",
+                                "Load both Map A and Map B before stacking.")
+            return
+        try:
+            stacked = stack_fold_maps(self.data.fold_map_A, self.data.fold_map_B)
+        except ValueError as e:
+            QMessageBox.critical(self, "Stack Error", str(e))
+            return
+        self.data.fold_stacked = stacked
+        self._rad_src_stacked.setChecked(True)
+        self.canvas._fold_source = 'stacked'
+        self.canvas._show_fold = True
+        self.canvas.redraw_all(self.data)
+        max_fold = int(stacked['fold'].max())
+        self._status_lbl.setText(
+            f"Stacked A+B complete. Max fold = {max_fold}")
+
+    def on_fold_source_changed(self):
+        """Called when any display-source radio button is toggled."""
+        if self._rad_src_survey.isChecked():
+            src = 'survey'
+        elif self._rad_src_A.isChecked():
+            src = 'loaded_A'
+        elif self._rad_src_B.isChecked():
+            src = 'loaded_B'
+        else:
+            src = 'stacked'
+
+        # Warn if the requested map is not available
+        check = {
+            'survey':   self.data.fold_full,
+            'loaded_A': self.data.fold_map_A,
+            'loaded_B': self.data.fold_map_B,
+            'stacked':  self.data.fold_stacked,
+        }
+        if check[src] is None:
+            label = {'survey': 'Survey Fold', 'loaded_A': 'Map A',
+                     'loaded_B': 'Map B', 'stacked': 'Stacked A+B'}[src]
+            QMessageBox.warning(self, "Warning",
+                                f"{label} is not yet available.")
+            self._rad_src_survey.setChecked(True)
+            return
+
+        self.canvas._fold_source = src
+        if self.canvas._show_fold:
+            self.canvas.redraw_all(self.data)
+
+    # ----------------------------------------------------------
+    # LINES LIST
+    # ----------------------------------------------------------
+
+    def _update_lines_list(self):
+        self._lines_list.clear()
+        for i, sl in enumerate(self.data.source_lines):
+            n = len(sl.points_df)
+            snap = "snapped" if sl.snapped else "no snap"
+            item = QListWidgetItem(
+                f"[SRC]  {sl.label}  —  {n} pts @ {sl.interval:.1f} m  ({snap})")
+            item.setData(Qt.UserRole, {'type': 'src_line', 'idx': i})
+            self._lines_list.addItem(item)
+        for i, rl in enumerate(self.data.receiver_lines):
+            n = len(rl.points_df)
+            snap = "snapped" if rl.snapped else "no snap"
+            item = QListWidgetItem(
+                f"[REC]  {rl.label}  —  {n} pts @ {rl.interval:.1f} m  ({snap})")
+            item.setData(Qt.UserRole, {'type': 'rec_line', 'idx': i})
+            self._lines_list.addItem(item)
+        for _, row in self.data.source_arb_pts.iterrows():
+            sp = int(row['sp'])
+            item = QListWidgetItem(
+                f"[SRC-PT]  SP={sp}  ({row['x']:.1f}, {row['y']:.1f})")
+            item.setData(Qt.UserRole, {'type': 'src_pt', 'sp': sp})
+            self._lines_list.addItem(item)
+        for _, row in self.data.receiver_arb_pts.iterrows():
+            sp = int(row['sp'])
+            item = QListWidgetItem(
+                f"[REC-PT]  SP={sp}  ({row['x']:.1f}, {row['y']:.1f})")
+            item.setData(Qt.UserRole, {'type': 'rec_pt', 'sp': sp})
+            self._lines_list.addItem(item)
+
+    def on_delete_selected_item(self):
+        """Delete whichever line or point is currently selected in the list."""
+        item = self._lines_list.currentItem()
+        if item is None:
+            self._status_lbl.setText("Select an item in the list first, then click Delete Selected")
+            return
+        meta = item.data(Qt.UserRole)
+        if meta is None:
+            return
+
+        kind = meta['type']
+
+        if kind == 'src_line':
+            idx = meta['idx']
+            if 0 <= idx < len(self.data.source_lines):
+                removed = self.data.source_lines.pop(idx)
+                self._status_lbl.setText(f"Deleted: {removed.label}")
+        elif kind == 'rec_line':
+            idx = meta['idx']
+            if 0 <= idx < len(self.data.receiver_lines):
+                removed = self.data.receiver_lines.pop(idx)
+                self._status_lbl.setText(f"Deleted: {removed.label}")
+        elif kind == 'src_pt':
+            sp = meta['sp']
+            self.data.source_arb_pts = (
+                self.data.source_arb_pts[self.data.source_arb_pts['sp'] != sp]
+                .reset_index(drop=True))
+            self._status_lbl.setText(f"Deleted source point SP={sp}")
+        elif kind == 'rec_pt':
+            sp = meta['sp']
+            self.data.receiver_arb_pts = (
+                self.data.receiver_arb_pts[self.data.receiver_arb_pts['sp'] != sp]
+                .reset_index(drop=True))
+            self._status_lbl.setText(f"Deleted receiver point SP={sp}")
+
+        self.canvas.redraw_all(self.data)
+        self._update_lines_list()
+        self._update_statistics()
+
+    def _on_list_double_clicked(self, item: QListWidgetItem):
+        """Double-click a list item to delete it immediately."""
+        meta = item.data(Qt.UserRole)
+        if meta is None:
+            return
+        kind = meta['type']
+        name = item.text()
+        reply = QMessageBox.question(
+            self, "Delete Item", f"Delete  {name} ?",
+            QMessageBox.Yes | QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self.on_delete_selected_item()
+
+    # ----------------------------------------------------------
+    # STATISTICS
+    # ----------------------------------------------------------
+
+    def _update_statistics(self):
+        s = self.data.get_statistics()
+        lines = [
+            "SURVEY STATISTICS",
+            "=" * 40,
+            "",
+            "SOURCES",
+            f"  Loaded CSV    : {s['src_loaded']:>8d} pts",
+            f"  Digitized     : {s['src_dig']:>8d} pts  ({s['n_src_lines']} lines)",
+            f"  Arbitrary pts : {s['src_arb']:>8d} pts",
+            f"  {'─'*28}",
+            f"  TOTAL         : {s['src_total']:>8d} pts",
+            "",
+            "RECEIVERS",
+            f"  Loaded CSV    : {s['rec_loaded']:>8d} pts",
+            f"  Digitized     : {s['rec_dig']:>8d} pts  ({s['n_rec_lines']} lines)",
+            f"  Arbitrary pts : {s['rec_arb']:>8d} pts",
+            f"  {'─'*28}",
+            f"  TOTAL         : {s['rec_total']:>8d} pts",
+        ]
+        if s['fold_max'] is not None:
+            lines += [
+                "",
+                f"FOLD MAP  (bin = {self.data.fold_bin_size:.0f} m)",
+                f"  Min fold    : {s['fold_min']:>8d}",
+                f"  Max fold    : {s['fold_max']:>8d}",
+                f"  Mean fold   : {s['fold_mean']:>8.2f}",
+                f"  Median fold : {s['fold_median']:>8.2f}",
+                f"  Coverage    : {s['fold_coverage']:>7.1f} %",
+            ]
+        if s['near_max'] is not None:
+            lines += [
+                "",
+                "OFFSET THRESHOLDS",
+                f"  Near  <  {s['near_max']:.0f} m",
+                f"  Mid   {s['near_max']:.0f} – {s['far_min']:.0f} m",
+                f"  Far   {s['far_min']:.0f} – {s['far_max']:.0f} m",
+            ]
+        self._stats_text.setText("\n".join(lines))
+
+    # ----------------------------------------------------------
+    # EXPORT
+    # ----------------------------------------------------------
+
+    def on_export_sources(self):
+        df = self.data.all_source_points()
+        if len(df) == 0:
+            QMessageBox.warning(self, "Warning", "No source points to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Sources CSV", "sources_export.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        try:
+            out = df.rename(columns={
+                'line_id': 'Line', 'point_idx': 'Point',
+                'sp': 'SP', 'x': 'X', 'y': 'Y', 'z': 'Z'
+            })[['Line', 'Point', 'SP', 'X', 'Y', 'Z']]
+            out['X'] = out['X'].round(2)
+            out['Y'] = out['Y'].round(2)
+            out['Z'] = out['Z'].round(1)
+            out.to_csv(path, index=False)
+            self._status_lbl.setText(
+                f"Exported {len(out)} source points → {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Export failed:\n{e}")
+
+    def on_export_receivers(self):
+        df = self.data.all_receiver_points()
+        if len(df) == 0:
+            QMessageBox.warning(self, "Warning", "No receiver points to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Receivers CSV", "receivers_export.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        try:
+            out = df.rename(columns={
+                'line_id': 'Line', 'point_idx': 'Point',
+                'sp': 'SP', 'x': 'X', 'y': 'Y', 'z': 'Z'
+            })[['Line', 'Point', 'SP', 'X', 'Y', 'Z']]
+            out['X'] = out['X'].round(2)
+            out['Y'] = out['Y'].round(2)
+            out['Z'] = out['Z'].round(1)
+            out.to_csv(path, index=False)
+            self._status_lbl.setText(
+                f"Exported {len(out)} receiver points → {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Export failed:\n{e}")
+
+    # ----------------------------------------------------------
+    # SESSION SAVE / LOAD
+    # ----------------------------------------------------------
+
+    def on_save_session(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Session", "survey_session.ssd",
+            "Survey Session (*.ssd);;All Files (*)")
+        if not path:
+            return
+        try:
+            state = self._collect_state()
+            with open(path, 'wb') as f:
+                pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+            self._status_lbl.setText(f"Session saved: {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to save session:\n{e}")
+
+    def on_load_session(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Session", "",
+            "Survey Session (*.ssd);;All Files (*)")
+        if not path:
+            return
+        try:
+            with open(path, 'rb') as f:
+                state = pickle.load(f)
+            self._apply_state(state)
+            self.canvas.redraw_all(self.data)
+            self._update_lines_list()
+            self._update_statistics()
+            self._status_lbl.setText(f"Session loaded: {os.path.basename(path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to load session:\n{e}")
+
+    def _collect_state(self) -> dict:
+        """Serialize all application state into a pickleable dict."""
+        def _line_to_dict(sl):
+            return {
+                'line_id':   sl.line_id,
+                'line_type': sl.line_type,
+                'label':     sl.label,
+                'vertices':  sl.vertices,
+                'points_df': sl.points_df.to_dict('list'),
+                'interval':  sl.interval,
+                'snapped':   sl.snapped,
+                'color':     sl.color,
+            }
+
+        xlim = self.canvas.ax.get_xlim()
+        ylim = self.canvas.ax.get_ylim()
+        had_view = not (xlim == (0.0, 1.0) and ylim == (0.0, 1.0))
+
+        return {
+            'version': 1,
+            # File paths (re-opened on load)
+            'raster_path':      self._raster_path,
+            'shapefile_paths':  list(self._shapefile_paths),
+            'snap_layer_name':  self._snap_combo.currentText(),
+            # EPSG / CRS
+            'raster_epsg':  self.data.raster_epsg,
+            'epsg_text':    self._epsg_edit.text(),
+            # Loaded CSV data (serialized as dict-of-lists)
+            'loaded_sources':   (self.data.loaded_sources.to_dict('list')
+                                 if self.data.loaded_sources is not None else None),
+            'loaded_receivers': (self.data.loaded_receivers.to_dict('list')
+                                 if self.data.loaded_receivers is not None else None),
+            # Digitized geometry
+            'source_lines':    [_line_to_dict(sl) for sl in self.data.source_lines],
+            'receiver_lines':  [_line_to_dict(rl) for rl in self.data.receiver_lines],
+            'source_arb_pts':  self.data.source_arb_pts.to_dict('list'),
+            'receiver_arb_pts':self.data.receiver_arb_pts.to_dict('list'),
+            # Fold (numpy arrays stored natively by pickle)
+            'fold_bin_size':       self.data.fold_bin_size,
+            'fold_full':           self.data.fold_full,
+            'fold_near':           self.data.fold_near,
+            'fold_mid':            self.data.fold_mid,
+            'fold_far':            self.data.fold_far,
+            'fold_x_edges':        self.data.fold_x_edges,
+            'fold_y_edges':        self.data.fold_y_edges,
+            'offset_thresholds':   self.data.offset_thresholds,
+            # Fold Map I/O
+            'fold_map_A':          self.data.fold_map_A,
+            'fold_map_B':          self.data.fold_map_B,
+            'fold_stacked':        self.data.fold_stacked,
+            'fold_source':         self.canvas._fold_source,
+            # View
+            'view_xlim':  list(xlim) if had_view else None,
+            'view_ylim':  list(ylim) if had_view else None,
+            'home_xlim':  (list(self.canvas._home_xlim)
+                           if self.canvas._home_xlim is not None else None),
+            'home_ylim':  (list(self.canvas._home_ylim)
+                           if self.canvas._home_ylim is not None else None),
+            # UI settings
+            'src_interval':   self._src_intv.value(),
+            'rec_interval':   self._rec_intv.value(),
+            'snap_enabled':   self._chk_snap.isChecked(),
+            'snap_dist':      self._snap_dist.value(),
+            'smooth_enabled': self._chk_smooth.isChecked(),
+            'show_sources':   self._chk_src.isChecked(),
+            'show_receivers': self._chk_rec.isChecked(),
+            'show_raster':    self._chk_rast.isChecked(),
+            'show_vectors':   self._chk_vec.isChecked(),
+            'show_bin_grid':  self._chk_bin_grid.isChecked(),
+            'show_fold':      self.canvas._show_fold,
+            'fold_type':      self.canvas._fold_type,
+            'fold_vmax':      self._vmax_spin.value(),
+            'offset_mode':    'manual' if self._rad_manual.isChecked() else 'auto',
+            'near_threshold':    self._near_spin.value(),
+            'far_threshold':     self._far_spin.value(),
+            'far_max_threshold': self._far_max_spin.value(),
+            'raster_dpi':        self._raster_dpi_spin.value(),
+        }
+
+    def _apply_state(self, state: dict):
+        """Restore application state from a saved session dict."""
+        if state.get('version') != 1:
+            raise ValueError("Incompatible session file version.")
+
+        def _dict_to_line(d) -> SurveyLine:
+            return SurveyLine(
+                line_id=d['line_id'],
+                line_type=d['line_type'],
+                label=d['label'],
+                vertices=d['vertices'],
+                points_df=pd.DataFrame(d['points_df']),
+                interval=d['interval'],
+                snapped=d['snapped'],
+                color=d['color'],
+            )
+
+        # Close existing raster
+        if self.data.raster_dataset is not None:
+            try:
+                self.data.raster_dataset.close()
+            except Exception:
+                pass
+
+        # Fresh data store
+        self.data = SurveyData()
+        self._raster_path = None
+        self._shapefile_paths = []
+
+        # --- EPSG ---
+        self.data.raster_epsg = state.get('raster_epsg', DEFAULT_EPSG)
+        self._epsg_edit.setText(state.get('epsg_text', str(DEFAULT_EPSG)))
+
+        # --- Raster ---
+        raster_path = state.get('raster_path')
+        if raster_path and os.path.isfile(raster_path):
+            try:
+                ds = rasterio.open(raster_path)
+                self.data.raster_dataset = ds
+                self._raster_path = raster_path
+                self._tiff_label.setText(os.path.basename(raster_path))
+                self._tiff_label.setStyleSheet("color:green;font-size:10px;")
+            except Exception:
+                self._tiff_label.setText(f"Could not reopen: {os.path.basename(raster_path)}")
+                self._tiff_label.setStyleSheet("color:orange;font-size:10px;")
+        else:
+            self._tiff_label.setText("No raster loaded")
+            self._tiff_label.setStyleSheet("color:gray;font-size:10px;")
+
+        # --- Shapefiles ---
+        self._snap_combo.clear()
+        self._snap_combo.addItem("(none)")
+        shp_names = []
+        target_epsg = (int(self._epsg_edit.text())
+                       if self._epsg_edit.text().isdigit() else DEFAULT_EPSG)
+        _enc = ['utf-8', 'cp932', 'shift_jis', 'latin-1', 'cp1252']
+        for shp_path in state.get('shapefile_paths', []):
+            if not os.path.isfile(shp_path):
+                continue
+            try:
+                gdf = None
+                for enc in _enc:
+                    try:
+                        gdf = gpd.read_file(shp_path, encoding=enc)
+                        break
+                    except (UnicodeDecodeError, UnicodeError):
+                        continue
+                if gdf is None:
+                    continue
+                if gdf.crs is None:
+                    gdf = gdf.set_crs(epsg=target_epsg)
+                elif gdf.crs.to_epsg() != target_epsg:
+                    gdf = gdf.to_crs(epsg=target_epsg)
+                name = os.path.basename(shp_path)
+                self.data.vector_layers.append({'name': name, 'gdf': gdf})
+                self._shapefile_paths.append(shp_path)
+                self._snap_combo.addItem(name)
+                shp_names.append(name)
+            except Exception:
+                pass
+        if shp_names:
+            self._shp_label.setText(", ".join(shp_names))
+            self._shp_label.setStyleSheet("color:green;font-size:10px;")
+        else:
+            self._shp_label.setText("No shapefiles loaded")
+            self._shp_label.setStyleSheet("color:gray;font-size:10px;")
+
+        # --- Restore snap layer ---
+        snap_name = state.get('snap_layer_name', '(none)')
+        if snap_name != '(none)':
+            for i in range(self._snap_combo.count()):
+                if self._snap_combo.itemText(i) == snap_name:
+                    self._snap_combo.setCurrentIndex(i)
+                    layer_idx = i - 1
+                    if 0 <= layer_idx < len(self.data.vector_layers):
+                        gdf = self.data.vector_layers[layer_idx]['gdf']
+                        self.data.snap_gdf = gdf
+                        tree, coords = build_snap_tree(gdf)
+                        self.data.snap_tree = tree
+                        self.data.snap_coords = coords
+                    break
+
+        # --- CSV survey points ---
+        _c = ['pt_id', 'sp', 'x', 'y', 'z']
+        src_dict = state.get('loaded_sources')
+        self.data.loaded_sources = pd.DataFrame(src_dict) if src_dict else None
+        if self.data.loaded_sources is not None and len(self.data.loaded_sources):
+            self._src_csv_lbl.setText(f"(session)  ({len(self.data.loaded_sources)} pts)")
+            self._src_csv_lbl.setStyleSheet("color:green;font-size:10px;")
+        else:
+            self._src_csv_lbl.setText("No source CSV loaded")
+            self._src_csv_lbl.setStyleSheet("color:gray;font-size:10px;")
+
+        rec_dict = state.get('loaded_receivers')
+        self.data.loaded_receivers = pd.DataFrame(rec_dict) if rec_dict else None
+        if self.data.loaded_receivers is not None and len(self.data.loaded_receivers):
+            self._rec_csv_lbl.setText(f"(session)  ({len(self.data.loaded_receivers)} pts)")
+            self._rec_csv_lbl.setStyleSheet("color:green;font-size:10px;")
+        else:
+            self._rec_csv_lbl.setText("No receiver CSV loaded")
+            self._rec_csv_lbl.setStyleSheet("color:gray;font-size:10px;")
+
+        # --- Digitized lines ---
+        self.data.source_lines   = [_dict_to_line(d) for d in state.get('source_lines', [])]
+        self.data.receiver_lines = [_dict_to_line(d) for d in state.get('receiver_lines', [])]
+
+        # --- Arbitrary points ---
+        src_arb = state.get('source_arb_pts')
+        self.data.source_arb_pts = (pd.DataFrame(src_arb)
+                                    if src_arb else pd.DataFrame(columns=_c))
+        rec_arb = state.get('receiver_arb_pts')
+        self.data.receiver_arb_pts = (pd.DataFrame(rec_arb)
+                                      if rec_arb else pd.DataFrame(columns=_c))
+
+        # --- Fold ---
+        self.data.fold_bin_size      = state.get('fold_bin_size', DEFAULT_BIN_SIZE)
+        self.data.fold_full          = state.get('fold_full')
+        self.data.fold_near          = state.get('fold_near')
+        self.data.fold_mid           = state.get('fold_mid')
+        self.data.fold_far           = state.get('fold_far')
+        self.data.fold_x_edges       = state.get('fold_x_edges')
+        self.data.fold_y_edges       = state.get('fold_y_edges')
+        self.data.offset_thresholds  = state.get('offset_thresholds')
+        # Fold Map I/O
+        self.data.fold_map_A         = state.get('fold_map_A')
+        self.data.fold_map_B         = state.get('fold_map_B')
+        self.data.fold_stacked       = state.get('fold_stacked')
+        fold_source = state.get('fold_source', 'survey')
+        self.canvas._fold_source = fold_source
+        # Restore radio button selection
+        rb_map = {'survey':   self._rad_src_survey,
+                  'loaded_A': self._rad_src_A,
+                  'loaded_B': self._rad_src_B,
+                  'stacked':  self._rad_src_stacked}
+        rb_map.get(fold_source, self._rad_src_survey).setChecked(True)
+        # Restore filename labels
+        if self.data.fold_map_A is not None:
+            self._lbl_fold_A.setText("(restored from session)")
+        if self.data.fold_map_B is not None:
+            self._lbl_fold_B.setText("(restored from session)")
+        self._bin_spin.setValue(self.data.fold_bin_size)
+        if self.data.offset_thresholds:
+            t = self.data.offset_thresholds
+            if len(t) == 3:
+                n, f, fmax = t
+                self._near_spin.setValue(n)
+                self._far_spin.setValue(f)
+                self._far_max_spin.setValue(fmax)
+            elif len(t) == 2:          # backwards-compat: old state without far_max
+                n, f = t
+                self._near_spin.setValue(n)
+                self._far_spin.setValue(f)
+
+        # --- UI settings ---
+        self._src_intv.setValue(state.get('src_interval', DEFAULT_SRC_INTERVAL))
+        self._rec_intv.setValue(state.get('rec_interval', DEFAULT_REC_INTERVAL))
+        self._chk_snap.setChecked(state.get('snap_enabled', False))
+        self._snap_dist.setValue(state.get('snap_dist', DEFAULT_SNAP_DIST))
+        self._chk_smooth.setChecked(state.get('smooth_enabled', True))
+        self._chk_src.setChecked(state.get('show_sources', True))
+        self._chk_rec.setChecked(state.get('show_receivers', True))
+        self._chk_rast.setChecked(state.get('show_raster', True))
+        raster_dpi = state.get('raster_dpi', DEFAULT_RASTER_DPI)
+        self._raster_dpi_spin.setValue(raster_dpi)
+        self.canvas._raster_dpi = raster_dpi
+        self._chk_vec.setChecked(state.get('show_vectors', True))
+        self._chk_bin_grid.setChecked(state.get('show_bin_grid', False))
+        self._vmax_spin.setValue(state.get('fold_vmax', 100))
+        if state.get('offset_mode') == 'manual':
+            self._rad_manual.setChecked(True)
+        else:
+            self._rad_auto.setChecked(True)
+
+        # --- Canvas display flags ---
+        self.canvas._show_sources   = state.get('show_sources', True)
+        self.canvas._show_receivers = state.get('show_receivers', True)
+        self.canvas._show_raster    = state.get('show_raster', True)
+        self.canvas._show_vectors   = state.get('show_vectors', True)
+        self.canvas._show_bin_grid  = state.get('show_bin_grid', False)
+        self.canvas._show_fold      = state.get('show_fold', False)
+        self.canvas._fold_type      = state.get('fold_type', 'full')
+        self.canvas._fold_vmax      = state.get('fold_vmax', 100)
+
+        # --- View extent (set before redraw_all so it gets preserved) ---
+        view_xlim = state.get('view_xlim')
+        view_ylim = state.get('view_ylim')
+        if view_xlim and view_ylim:
+            self.canvas.ax.set_xlim(view_xlim)
+            self.canvas.ax.set_ylim(view_ylim)
+        home_xlim = state.get('home_xlim')
+        home_ylim = state.get('home_ylim')
+        if home_xlim and home_ylim:
+            self.canvas._home_xlim = tuple(home_xlim)
+            self.canvas._home_ylim = tuple(home_ylim)
+
+    # ----------------------------------------------------------
+    # CLOSE
+    # ----------------------------------------------------------
+
+    def closeEvent(self, event):
+        if self.data.raster_dataset is not None:
+            try:
+                self.data.raster_dataset.close()
+            except Exception:
+                pass
+        event.accept()
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    window = SeismicSurveyDesigner()
+    window.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == '__main__':
+    main()

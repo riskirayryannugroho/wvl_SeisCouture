@@ -1,0 +1,274 @@
+# Seismic Survey Designer
+
+An interactive desktop tool for planning land seismic surveys. Load a GeoTIFF basemap and road/track shapefiles, digitize source and receiver lines (optionally snapped to roads), and compute CMP fold maps (full, near, mid and far offset) to check coverage before going to the field. Export station lists as CSV for the field crew or for downstream optimization.
+
+Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
+
+![Digitizing source lines snapped to tracks over a basemap](docs/screenshots/01_digitize.png)
+
+---
+
+## Features
+
+**GIS layers**
+- Load a **GeoTIFF** basemap (RGB or single band). Reads are windowed, so multi-GB rasters pan and zoom smoothly, and detail is re-read at native resolution as you zoom in.
+- Load any number of **shapefiles** (roads, tracks, boundaries, target areas). They are reprojected to the project CRS automatically. Japanese and other legacy encodings (`cp932`, `shift_jis`, `latin-1`) are detected.
+- The project CRS is taken from the GeoTIFF, or set by EPSG code.
+
+**Digitizing**
+- **Source and receiver lines** with any number of vertices. Points are generated at an exact interval measured *along* the line (defaults: 50 m sources, 25 m receivers).
+- **Snap to road/track.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
+- **Smoothing** of free-hand lines (Chaikin) when snapping is off.
+- **Single arbitrary source/receiver points**, point deletion, undo of the last vertex, and deletion of the last line or of a selected line.
+- Automatic SP numbering: source line *n* starts at `1000·n + 1`, receiver line *n* at `5000 + 1000·(n−1) + 1`, and arbitrary points at 9001 (sources) or 19001 (receivers).
+
+**Fold analysis**
+- **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
+- **Offset classes (near / mid / far)**: either automatic (33rd/66th percentile of all offsets) or manual thresholds. Offset is the full source–receiver distance.
+- An adjustable colour scale and a CMP **bin grid** overlay.
+- **Fold map I/O**: export any fold map to CSV, load two fold maps (A and B), and **stack** them onto a union grid. This is useful for combining two survey phases.
+
+**Data in and out**
+- Import existing source/receiver stations from CSV.
+- Export all stations (loaded + digitized + arbitrary) as `Line, Point, SP, X, Y, Z` CSV.
+- Save and restore the whole working session (`.ssd`).
+- A live statistics panel shows point counts per category and fold min/max/mean/median/coverage.
+
+| Full-offset fold | Far-offset fold |
+|---|---|
+| ![Full-offset fold map](docs/screenshots/02_fold_full.png) | ![Far-offset fold map](docs/screenshots/03_fold_far_offset.png) |
+
+![Statistics panel and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
+
+---
+
+## Installation
+
+The project is managed with [uv](https://docs.astral.sh/uv/). uv installs the right Python version (3.12, pinned in `.python-version`) and the exact package versions in `uv.lock`. All dependencies, including GDAL (through `rasterio`/`pyogrio`) and Qt, come as prebuilt wheels, so you don't need conda or a compiler.
+
+The lockfile is tested on Windows x64. It is also resolved for Linux x86-64 and macOS Apple Silicon.
+
+### 1. Install uv (once per machine)
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+```bash
+# Linux / macOS
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Then open a new terminal so `uv` is on your PATH.
+
+### 2. Clone and install
+
+```bash
+git clone https://github.com/<your-account>/seismic-survey-designer.git
+cd seismic-survey-designer
+uv sync
+```
+
+`uv sync` creates a `.venv/` folder in the project, downloads Python 3.12 if needed, and installs the locked dependencies plus the app itself. The first run downloads about 200 MB.
+
+### Without uv
+
+You can also install with plain pip (Python 3.10+). Versions are not locked this way:
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
+pip install .
+```
+
+---
+
+## Running
+
+```bash
+uv run seismic-survey-designer
+```
+
+Or run the script directly with `uv run python seismic_survey_designer.py`. If you have activated `.venv`, the command is just `seismic-survey-designer`.
+
+### Updating
+
+```bash
+git pull
+uv sync            # installs whatever uv.lock now specifies
+```
+
+Maintainers can bump dependency versions with `uv lock --upgrade`, test, and then commit the new `uv.lock`.
+
+---
+
+## Quick start with the example data
+
+The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (EPSG:32654): a 4 × 3 km hillshade basemap, five roads, 507 receivers and 130 sources.
+
+1. **Files tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
+2. **Files tab → Load Shapefile** → `examples/example_roads.shp`.
+3. In **Snap layer**, pick `example_roads.shp` and click **Set as Snap Layer**.
+4. **Files tab → Load Receiver CSV** → `examples/example_receivers.csv`.
+5. Go to the **Digitize** tab and tick **Enable Snap to Road / Track**.
+6. Press **S** (or click **✦ +SrcLine**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
+7. Go to the **Fold** tab and click **Calculate Fold Map**. Use the *Full / Near / Mid / Far Offset* tabs to switch views.
+8. **Statistics tab → Export Sources CSV / Export Receivers CSV** to save the design.
+
+To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6.
+
+---
+
+## How to use
+
+The window has a toolbar (digitize modes), a sidebar with five tabs, and the map. The status bar shows the cursor's map coordinates.
+
+### Toolbar and keyboard shortcuts
+
+| Button | Key | Action |
+|---|---|---|
+| ✋ Pan | `P` | Pan/select mode. Use the matplotlib toolbar above the map for zoom-box and pan. |
+| ✦ +SrcLine | `S` | Digitize a source line: left-click vertices, then right-click or double-click to finish. |
+| ▲ +RecLine | `R` | Digitize a receiver line. |
+| ✦ +SrcPt | `Shift+S` | Each click places one arbitrary source point. |
+| ▲ +RecPt | `Shift+R` | Each click places one arbitrary receiver point. |
+| ✕ DelPt | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
+| ↩ Undo Vertex | `Ctrl+Z` | Remove the last vertex of the line in progress. |
+| 🗑 Del Last Line | `Del` | Delete the most recently digitized line. |
+| ⛶ Fit All | `F` | Zoom to the extent of all data. |
+| 🔍- Step Out | `-` | Zoom out one step. |
+| 📌 Set Home / 🏠 Home | `H` | Save the current view, or return to it. |
+| ⊞ Bin Grid | `G` | Toggle the CMP bin grid overlay. |
+
+### Sidebar tabs
+
+- **Files**: load and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); choose the snap layer; and toggle the display of each layer.
+- **Digitize**: set the source and receiver intervals, the snap on/off switch, the max snap distance (default 25 m) and smoothing. It also has *Finish* / *Cancel* for the line in progress and a list of digitized lines and points (double-click an item to delete it).
+- **Fold**: set the bin size and calculate the fold. Here you also set the offset classification (auto or manual near/far thresholds) and choose which fold map is displayed and its colour-scale max.
+- **Statistics**: shows the survey summary and holds the CSV export buttons.
+- **Fold Map I/O**: export the current fold map (full/near/mid/far) to CSV, load maps A and B, stack them, and choose which map to display.
+
+### Snapping tips
+
+- Snapping uses the nearest road vertex within **Max Snap Distance**. A part of your trace that is farther than this from the road is left unsnapped. On winding roads, click more vertices, or raise the snap distance.
+- The snap index is built at 5 m along the road geometry, so the snapped path follows curves closely.
+
+---
+
+## File formats
+
+### Station CSV (import)
+
+The file must be comma-delimited with a header row. Column names are case-insensitive.
+
+| Column | Required | Notes |
+|---|---|---|
+| `X`, `Y` | yes | Projected coordinates in the project CRS (metres) |
+| `Z` | no | Elevation. Defaults to 0. |
+| `SP` | no | Station number. `SHOTPOINT` or `RECNO` are also accepted. If absent, stations are numbered 1…N. |
+
+Any other columns are ignored.
+
+### Station CSV (export)
+
+```csv
+Line,Point,SP,X,Y,Z
+1,1,1001,481150.0,4730000.0,0.0
+1,2,1002,481174.31,4730043.69,0.0
+```
+
+`Line` is `0` for stations loaded from CSV, `1…n` for digitized lines, and `-1` for arbitrary points.
+
+### Fold map CSV
+
+```csv
+x_center,y_center,fold
+480012.5,4730012.5,3
+```
+
+Only non-zero bins are written. On load, the bin size is inferred from the spacing of the bin centres. Two maps can only be stacked if they have the same bin size.
+
+### Session file (`.ssd`)
+
+A session stores the CSV-loaded stations, the digitized lines and points, the settings, the fold maps, and the *paths* to the loaded GeoTIFF and shapefiles. If you move those GIS files, reload them after opening the session.
+
+> ⚠️ Session files are Python **pickles**. Only open `.ssd` files that you or someone you trust created, because loading a pickle can run arbitrary code.
+
+---
+
+## Using it as a library
+
+The geometry and fold functions don't depend on the GUI and can be imported:
+
+```python
+import numpy as np
+from seismic_survey_designer import (
+    interpolate_points_along_line, calculate_fold_map,
+    calculate_offset_fold_maps, export_fold_to_csv,
+)
+
+pts = interpolate_points_along_line([(0, 0), (1000, 0), (1500, 500)], interval=25.0)
+src = np.array([[500, -500], [500, 500]], dtype=float)
+rec = pts[['x', 'y']].to_numpy()
+
+fold, xe, ye = calculate_fold_map(src, rec, bin_size=25.0)
+near, mid, far, near_max, far_min, far_max = calculate_offset_fold_maps(src, rec, xe, ye)
+export_fold_to_csv(fold, xe, ye, "fold_full.csv")
+```
+
+Importing the module sets the matplotlib backend to `Qt5Agg`, so PyQt5 must be installed.
+
+---
+
+## Troubleshooting
+
+**uv warns ``VIRTUAL_ENV=... does not match the project environment path `.venv` ``.**
+Another environment (for example a conda env) is active in that terminal. uv ignores it and uses the project's `.venv`, so the warning is harmless. Run `conda deactivate` to silence it.
+
+**`uv sync` says a package "doesn't have a source distribution or wheel for the current platform".**
+The lock covers Windows x64, Linux x86-64 and macOS arm64. For another platform (for example an Intel Mac), add it to `required-environments` in `pyproject.toml`, then run `uv lock`.
+
+**The app crashes silently on the first draw (conda environments on Windows).**
+This doesn't happen with the uv setup. If you run the app from a conda env instead, NumPy may be linked to MKL without a working Intel OpenMP runtime. You'll see `Windows fatal exception: code 0xc06d007f` under `python -X faulthandler`. Either run `conda install -c conda-forge intel-openmp`, or set `$env:MKL_THREADING_LAYER = "SEQUENTIAL"` before you launch.
+
+**A shapefile loaded before any GeoTIFF lands in the wrong place, or fails to load.**
+Shapefiles are reprojected to the EPSG code in the *Files* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
+
+**Fold calculation is slow.**
+The cost scales with *sources × receivers*. Use a larger bin size while iterating on the layout.
+
+---
+
+## Repository layout
+
+```
+seismic-survey-designer/
+├── seismic_survey_designer.py   # the application (single module)
+├── pyproject.toml               # dependencies + the seismic-survey-designer command
+├── uv.lock                      # exact, cross-platform dependency versions (commit it)
+├── .python-version              # Python version uv uses (3.12)
+├── examples/                    # synthetic demo data (EPSG:32654)
+│   ├── example_basemap.tif
+│   ├── example_roads.shp (+ .dbf .shx .prj .cpg)
+│   ├── example_sources.csv
+│   └── example_receivers.csv
+├── docs/screenshots/            # images used in this README
+└── tools/
+    ├── make_example_data.py     # regenerates examples/
+    └── make_screenshots.py      # regenerates docs/screenshots/ by driving the GUI
+```
+
+To regenerate the demo data and screenshots:
+
+```bash
+uv run python tools/make_example_data.py
+uv run python tools/make_screenshots.py
+```
+
+---
+
+## License
+
+<!-- TODO: choose a license (e.g. MIT, Apache-2.0) and add a LICENSE file before publishing. -->
+No license has been chosen yet. Until a `LICENSE` file is added, all rights are reserved.

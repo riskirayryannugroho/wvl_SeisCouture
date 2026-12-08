@@ -1,0 +1,117 @@
+"""
+Regenerate the README screenshots in ../docs/screenshots/ by driving the real
+GUI with the synthetic example data (run make_example_data.py first).
+
+File dialogs are stubbed so the normal load handlers run unchanged.
+
+Run:
+    uv run python tools/make_screenshots.py
+"""
+
+import os
+import sys
+
+import numpy as np
+import geopandas as gpd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, '..'))
+EX = os.path.join(ROOT, 'examples')
+OUT = os.path.join(ROOT, 'docs', 'screenshots')
+sys.path.insert(0, ROOT)
+
+import seismic_survey_designer as ssd                      # noqa: E402
+from PyQt5.QtWidgets import QApplication, QFileDialog      # noqa: E402
+
+_next_path = []
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (_next_path.pop(0), ''))
+
+
+def open_with(handler, path):
+    _next_path.append(path)
+    handler()
+
+
+def settle(app, win):
+    for _ in range(5):
+        app.processEvents()
+    win.canvas.draw()
+    app.processEvents()
+
+
+def shot(app, win, name):
+    settle(app, win)
+    path = os.path.join(OUT, name)
+    win.grab().save(path)
+    print('saved', path)
+
+
+def rough_trace(line, n=30, jitter=8.0, seed=0):
+    """Coarse, slightly-off vertices along a road, like a hand-clicked trace."""
+    rng = np.random.default_rng(seed)
+    pts = [line.interpolate(f, normalized=True) for f in np.linspace(0.02, 0.98, n)]
+    return [(p.x + rng.uniform(-jitter, jitter), p.y + rng.uniform(-jitter, jitter))
+            for p in pts]
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    win = ssd.SeismicSurveyDesigner()
+    win.resize(1500, 900)
+    win.show()
+    settle(app, win)
+
+    # GIS layers
+    open_with(win.on_load_geotiff, os.path.join(EX, 'example_basemap.tif'))
+    open_with(win.on_load_shapefile, os.path.join(EX, 'example_roads.shp'))
+    win._snap_combo.setCurrentIndex(1)
+    win.on_set_snap_layer()
+
+    # Receivers from CSV
+    open_with(win.on_load_receiver_csv, os.path.join(EX, 'example_receivers.csv'))
+
+    # Digitize two source lines, snapped to the N-S tracks
+    roads = gpd.read_file(os.path.join(EX, 'example_roads.shp')).set_index('name')
+    win._chk_snap.setChecked(True)
+    win._act_src_line.trigger()
+    for seed, name in enumerate(['West Track', 'East Track']):
+        win.canvas.temp_vertices = rough_trace(roads.geometry[name], seed=seed)
+        win.on_line_finished()
+
+    # Leave an in-progress receiver line on screen to show live digitizing
+    win._act_rec_line.trigger()
+    win.canvas.temp_vertices = rough_trace(roads.geometry['Ridge Road'], n=8, seed=5)[:4]
+    win.canvas._clear_temp_drawing()
+    win.canvas.redraw_all(win.data)
+    win._sidebar.setCurrentIndex(1)
+    shot(app, win, '01_digitize.png')
+    win.on_cancel_line()
+    win._act_pan.trigger()
+
+    # Fold
+    win._sidebar.setCurrentIndex(2)
+    win.on_calculate_fold()
+    win._vmax_spin.setValue(int(np.percentile(win.data.fold_full[win.data.fold_full > 0], 98)))
+    shot(app, win, '02_fold_full.png')
+
+    win._fold_tabs.setCurrentIndex(3)
+    shot(app, win, '03_fold_far_offset.png')
+
+    # Statistics, zoomed in on a line crossing with the bin grid shown
+    win._fold_tabs.setCurrentIndex(0)
+    win._sidebar.setCurrentIndex(3)
+    win.on_bin_grid_toggled(True)
+    ax = win.canvas.ax
+    cx, cy = roads.geometry['West Track'].intersection(roads.geometry['Ridge Road']).coords[0]
+    ax.set_xlim(cx - 300, cx + 300)
+    ax.set_ylim(cy - 240, cy + 240)
+    win.canvas.redraw_all(win.data)
+    shot(app, win, '04_statistics_bingrid.png')
+
+    win.close()
+
+
+if __name__ == '__main__':
+    main()

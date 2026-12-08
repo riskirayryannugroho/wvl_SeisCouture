@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Survey sessions and working outputs (may contain project data)
+*.ssd
+*_export*.csv
+fold_*.csv
+
+# Large rasters — keep only the small example basemap
+*.tif
+*.tiff
+!examples/example_basemap.tif
