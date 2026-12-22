@@ -31,13 +31,13 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
   - **In between** places sources midway between receivers; **Same** places them on the receiver positions.
   - In *In between* mode, no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
 
-![Edit tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
+![Design tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
 
 **Fold analysis**
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
 - **Offset classes (near / mid / far)**: either automatic (33rd/66th percentile of all offsets) or manual thresholds. Offset is the full source–receiver distance.
-- An adjustable colour scale and a CMP **bin grid** overlay.
-- **Fold map I/O**: export any fold map to CSV, load two fold maps (A and B), and **stack** them onto a union grid. This is useful for combining two survey phases.
+- A choice of colour maps (or your own three colours), adjustable scale and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
+- **Fold map files**: export any fold map to CSV, load two fold maps (A and B), and **stack** them onto a union grid. This is useful for combining two survey phases.
 
 **Data in and out**
 - Import existing source/receiver stations from CSV.
@@ -49,7 +49,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 |---|---|
 | ![Full-offset fold map](docs/screenshots/02_fold_full.png) | ![Far-offset fold map](docs/screenshots/03_fold_far_offset.png) |
 
-![Statistics panel and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
+![Report tab and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
 
 ---
 
@@ -118,22 +118,22 @@ Maintainers can bump dependency versions with `uv lock --upgrade`, test, and the
 
 The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (EPSG:32654): a 4 × 3 km hillshade basemap, five roads, 507 receivers and 130 sources.
 
-1. **Files tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
-2. **Files tab → Load Shapefile** → `examples/example_roads.shp`.
+1. **Data tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
+2. **Data tab → Load Shapefile** → `examples/example_roads.shp`.
 3. In **Snap layer**, pick `example_roads.shp` and click **Set as Snap Layer**.
-4. **Files tab → Load Receiver CSV** → `examples/example_receivers.csv`.
-5. Go to the **Digitize** tab and tick **Enable Snap to Road / Track**.
+4. **Data tab → Load Receiver CSV** → `examples/example_receivers.csv`.
+5. Go to the **Design** tab (*Draw lines*) and tick **Enable Snap to Road / Track**.
 6. Press **S** (or click **✦ +SrcLine**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
-7. Go to the **Fold** tab and click **Calculate Fold Map**. Use the *Full / Near / Mid / Far Offset* tabs to switch views.
-8. **Statistics tab → Export Sources CSV / Export Receivers CSV** to save the design.
+7. Go to the **Fold** tab and click **Calculate Fold Map**. Use the *Offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
+8. **Report tab → Export Sources CSV / Export Receivers CSV** to save the design.
 
-To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6. Alternatively, go to the **Edit** tab and click **Create Infill Sources** to put sources along the receiver lines.
+To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6. Alternatively, go to **Design → Infill sources** and click **Create Infill Sources** to put sources along the receiver lines.
 
 ---
 
 ## How to use
 
-The window has a toolbar (digitize and delete modes), a sidebar with six tabs, and the map. The status bar shows the cursor's map coordinates.
+The window has a toolbar (digitize and delete modes), a sidebar with five tabs, and the map. The status bar shows the cursor's map coordinates.
 
 ### Toolbar and keyboard shortcuts
 
@@ -157,14 +157,18 @@ The window has a toolbar (digitize and delete modes), a sidebar with six tabs, a
 
 ### Sidebar tabs
 
-- **Files**: load and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); choose the snap layer; and toggle the display of each layer.
-- **Digitize**: set the source and receiver intervals, the snap on/off switch, the max snap distance (default 25 m) and smoothing. It also has *Finish* / *Cancel* for the line in progress and a list of digitized lines and points (double-click an item to delete it).
-- **Edit**: has two panels.
-  - *Delete Tools*: the delete target (Sources / Receivers / Both) and buttons for the four delete modes.
-  - *Source Infill on Receiver Line*: pick a receiver line (or all of them), the factor (1 = same interval as the receivers, 2 = double), and the mode (*In between* or *Same*), then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can delete it like any other line.
-- **Fold**: set the bin size and calculate the fold. Here you also set the offset classification (auto or manual near/far thresholds) and choose which fold map is displayed and its colour-scale max.
-- **Statistics**: shows the survey summary and holds the CSV export buttons.
-- **Fold Map I/O**: export the current fold map (full/near/mid/far) to CSV, load maps A and B, stack them, and choose which map to display.
+The tabs follow the order of the work.
+
+- **Data**: load and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); and choose the snap layer.
+- **Design**: has three sections, with the list of digitized lines and points below them (double-click an item to delete it). Choosing a tool in the toolbar opens its section.
+  - *Draw lines*: the source and receiver intervals, the snap on/off switch, the max snap distance (default 25 m), smoothing, and *Finish* / *Cancel* for the line in progress.
+  - *Infill sources*: pick a receiver line (or all of them), the factor (1 = same interval as the receivers, 2 = double), and the mode (*In between* or *Same*), then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can delete it like any other line.
+  - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
+- **Fold**: set the bin size and calculate the fold; set the offset classification (auto or manual near/far thresholds); choose which fold map to show; and load and stack two fold maps (A and B).
+- **Display**: show or hide each layer, choose the symbol and size of sources and receivers, and set the fold map colours, scale maximum and opacity. These settings are saved with the session.
+- **Report**: the survey summary and all CSV exports (sources, receivers and fold maps).
+
+![Display tab: larger symbols, custom fold colours and the bin grid over the fold map](docs/screenshots/06_display.png)
 
 ### Snapping tips
 
@@ -251,7 +255,7 @@ The lock covers Windows x64, Linux x86-64 and macOS arm64. For another platform 
 This doesn't happen with the uv setup. If you run the app from a conda env instead, NumPy may be linked to MKL without a working Intel OpenMP runtime. You'll see `Windows fatal exception: code 0xc06d007f` under `python -X faulthandler`. Either run `conda install -c conda-forge intel-openmp`, or set `$env:MKL_THREADING_LAYER = "SEQUENTIAL"` before you launch.
 
 **A shapefile loaded before any GeoTIFF lands in the wrong place, or fails to load.**
-Shapefiles are reprojected to the EPSG code in the *Files* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
+Shapefiles are reprojected to the EPSG code in the *Data* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
 
 **Fold calculation is slow.**
 The cost scales with *sources × receivers*. Use a larger bin size while iterating on the layout.
