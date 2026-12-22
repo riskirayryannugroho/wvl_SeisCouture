@@ -19,7 +19,8 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Source and receiver lines** with any number of vertices. Points are generated at an exact interval measured *along* the line (defaults: 50 m sources, 25 m receivers).
 - **Snap to road/track.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
 - **Smoothing** of free-hand lines (Chaikin) when snapping is off.
-- **Single arbitrary source/receiver points**, point deletion, undo of the last vertex, and deletion of the last line or of a selected line.
+- **Single arbitrary source/receiver points**, point deletion, and deletion of a selected line.
+- **Undo / redo** of every survey change (drawing, infill, deletes, CSV imports), up to 50 steps. While drawing, undo takes back the last vertex.
 - Automatic SP numbering: source line *n* starts at `1000·n + 1`, receiver line *n* at `5000 + 1000·(n−1) + 1`, and arbitrary points at 9001 (sources) or 19001 (receivers). Line ids are never reused after a line is deleted.
 
 **Editing**
@@ -31,7 +32,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
   - **In between** places sources midway between receivers; **Same** places them on the receiver positions.
   - In *In between* mode, no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
 
-![Design tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
+![Survey Design tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
 
 **Fold analysis**
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
@@ -49,7 +50,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 |---|---|
 | ![Full-offset fold map](docs/screenshots/02_fold_full.png) | ![Far-offset fold map](docs/screenshots/03_fold_far_offset.png) |
 
-![Report tab and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
+![Statistics in the Tools tab and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
 
 ---
 
@@ -118,55 +119,57 @@ Maintainers can bump dependency versions with `uv lock --upgrade`, test, and the
 
 The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (EPSG:32654): a 4 × 3 km hillshade basemap, five roads, 507 receivers and 130 sources.
 
-1. **Data tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
-2. **Data tab → Load Shapefile** → `examples/example_roads.shp`.
-3. In **Snap layer**, pick `example_roads.shp` and click **Set as Snap Layer**.
-4. **Data tab → Load Receiver CSV** → `examples/example_receivers.csv`.
-5. Go to the **Design** tab (*Draw lines*) and tick **Enable Snap to Road / Track**.
-6. Press **S** (or click **✦ +SrcLine**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
-7. Go to the **Fold** tab and click **Calculate Fold Map**. Use the *Offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
-8. **Report tab → Export Sources CSV / Export Receivers CSV** to save the design.
+1. **File tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
+2. **File tab → Load Shapefile** → `examples/example_roads.shp`.
+3. **Survey Design tab → Snap to road**: pick `example_roads.shp` as the **Snap layer** and tick **Snap new lines and points**.
+4. **File tab → Load Receiver CSV** → `examples/example_receivers.csv`.
+5. Press **S** (or click **Survey Design → ✦ Source line**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
+6. **Tools tab → Calculate Fold Map**. Use the *Show offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
+7. **File tab → Export → Sources / Receivers** to save the design.
 
-To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6. Alternatively, go to **Design → Infill sources** and click **Create Infill Sources** to put sources along the receiver lines.
+To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 5. Alternatively, go to **Survey Design → Infill sources** and click **Create Infill Sources** to put sources along the receiver lines.
 
 ---
 
 ## How to use
 
-The window has a toolbar (digitize and delete modes), a sidebar with five tabs, and the map. The status bar shows the cursor's map coordinates.
+The window has five general tabs along the top. The sidebar shows all the tools of the chosen tab. A small bar above the map holds the tools you need everywhere, and the status bar shows the cursor's map coordinates.
 
-### Toolbar and keyboard shortcuts
+### General tabs
 
-| Button | Key | Action |
-|---|---|---|
-| ✋ Pan | `P` | Pan/select mode. Use the matplotlib toolbar above the map for zoom-box and pan. |
-| ✦ +SrcLine | `S` | Digitize a source line: left-click vertices, then right-click or double-click to finish. |
-| ▲ +RecLine | `R` | Digitize a receiver line. |
-| ✦ +SrcPt | `Shift+S` | Each click places one arbitrary source point. |
-| ▲ +RecPt | `Shift+R` | Each click places one arbitrary receiver point. |
-| ✕ DelPt | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
-| ✂ DelLine | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
-| ⬚ DelRect | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
-| ⬠ DelPoly | `Shift+B` | Click polygon vertices, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
-| ↩ Undo Vertex | `Ctrl+Z` | Remove the last vertex of the line in progress. |
-| 🗑 Del Last Line | `Del` | Delete the most recently digitized line. |
-| ⛶ Fit All | `F` | Zoom to the extent of all data. |
-| 🔍- Step Out | `-` | Zoom out one step. |
-| 📌 Set Home / 🏠 Home | `H` | Save the current view, or return to it. |
-| ⊞ Bin Grid | `G` | Toggle the CMP bin grid overlay. |
-
-### Sidebar tabs
-
-The tabs follow the order of the work.
-
-- **Data**: load and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); and choose the snap layer.
-- **Design**: has three sections, with the list of digitized lines and points below them (double-click an item to delete it). Choosing a tool in the toolbar opens its section.
-  - *Draw lines*: the source and receiver intervals, the snap on/off switch, the max snap distance (default 25 m), smoothing, and *Finish* / *Cancel* for the line in progress.
+- **File**: save and load sessions; import and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); export sources, receivers and fold maps to CSV.
+- **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, scale maximum and opacity, and save a Home view. Symbols and colours are saved with the session.
+- **Survey Design**: has four sections, with the list of digitized lines and points below them (double-click an item to delete it).
+  - *Add sources and receivers*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing.
+  - *Snap to road*: the on/off switch, the snap layer and the max snap distance (default 25 m).
   - *Infill sources*: pick a receiver line (or all of them), the factor (1 = same interval as the receivers, 2 = double), and the mode (*In between* or *Same*), then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can delete it like any other line.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
-- **Fold**: set the bin size and calculate the fold; set the offset classification (auto or manual near/far thresholds); choose which fold map to show; and load and stack two fold maps (A and B).
-- **Display**: show or hide each layer, choose the symbol and size of sources and receivers, and set the fold map colours, scale maximum and opacity. These settings are saved with the session.
-- **Report**: the survey summary and all CSV exports (sources, receivers and fold maps).
+- **Tools**: *Fold map* (bin size, calculate, full/near/mid/far), *Offset classes* (auto or manual near/far thresholds), *Compare maps* (load, stack and choose between maps A and B) and *Statistics*.
+- **Help**: empty for now.
+
+### Tools and keyboard shortcuts
+
+The shortcuts work from any tab. A drawing or delete shortcut also opens its section.
+
+| Tool | Key | Action |
+|---|---|---|
+| ✋ Pan | `P` | Drag the map to move it. The mouse wheel zooms in every mode. |
+| 🔍 Zoom box | `Z` | Drag a box to zoom in. |
+| 🔍- Zoom out | `-` | Zoom out one step. |
+| ⛶ Fit all | `F` | Zoom to the extent of all data. |
+| ↩ Undo / ↪ Redo | `Ctrl+Z` / `Ctrl+Y` | Undo or redo the last survey change. While drawing, undo removes the last vertex. The fold map is not recalculated. |
+| 💾 Save image | | Save the map as a picture. |
+| ✦ Source line | `S` | Left-click vertices, then right-click or double-click to finish. |
+| ▲ Receiver line | `R` | The same, for a receiver line. |
+| ✦ Single source | `Shift+S` | Each click places one source. |
+| ▲ Single receiver | `Shift+R` | Each click places one receiver. |
+| ✕ One point | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
+| ✂ Whole line | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
+| ⬚ In a box | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
+| ⬠ In a polygon | `Shift+B` | Click the corners, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
+| Delete Selected | `Del` | Delete the item selected in the lines list. |
+| 🏠 Go to Home | `H` | Return to the view saved with 📌 Set Home. |
+| Bin grid | `G` | Show or hide the bin grid. |
 
 ![Display tab: larger symbols, custom fold colours and the bin grid over the fold map](docs/screenshots/06_display.png)
 
@@ -255,7 +258,7 @@ The lock covers Windows x64, Linux x86-64 and macOS arm64. For another platform 
 This doesn't happen with the uv setup. If you run the app from a conda env instead, NumPy may be linked to MKL without a working Intel OpenMP runtime. You'll see `Windows fatal exception: code 0xc06d007f` under `python -X faulthandler`. Either run `conda install -c conda-forge intel-openmp`, or set `$env:MKL_THREADING_LAYER = "SEQUENTIAL"` before you launch.
 
 **A shapefile loaded before any GeoTIFF lands in the wrong place, or fails to load.**
-Shapefiles are reprojected to the EPSG code in the *Data* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
+Shapefiles are reprojected to the EPSG code in the *File* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
 
 **Fold calculation is slow.**
 The cost scales with *sources × receivers*. Use a larger bin size while iterating on the layout.

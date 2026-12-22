@@ -11,6 +11,7 @@ Run:
     python seismic_survey_designer.py
 """
 
+import copy
 import sys
 import time
 import os
@@ -38,13 +39,13 @@ from matplotlib.colors import LinearSegmentedColormap
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QTabWidget, QGroupBox, QPushButton, QLabel, QLineEdit,
+    QSplitter, QGroupBox, QPushButton, QLabel, QLineEdit,
     QDoubleSpinBox, QSpinBox, QCheckBox, QRadioButton, QComboBox,
     QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
-    QToolBar, QAction, QActionGroup, QTextEdit, QSizePolicy,
+    QToolBar, QToolButton, QTabBar, QStackedWidget, QAction, QActionGroup, QTextEdit, QSizePolicy,
     QScrollArea, QToolBox, QGridLayout, QColorDialog, QAbstractSpinBox
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QSize, QTimer
+from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QTimer
 from PyQt5.QtGui import QColor, QFont
 
 # ============================================================
@@ -64,6 +65,13 @@ REC_LINE_COLORS = ['#377eb8', '#4daf4a', '#00ced1', '#1f78b4', '#006d2c',
                    '#0570b0', '#2ca25f', '#6a3d9a']
 
 MIN_UI_FONT_PT = 10         # smallest application font size
+UNDO_LIMIT = 50             # number of edits that can be undone
+
+# General tabs, in display order
+TAB_FILE, TAB_DISPLAY, TAB_DESIGN, TAB_TOOLS, TAB_HELP = range(5)
+# Sections of the Survey Design tab
+SEC_ADD, SEC_SNAP, SEC_INFILL, SEC_DELETE = range(4)
+NAV_MODES = ('pan', 'zoom_box')     # modes that move the view, not the survey
 
 # Display tab choices: (label, matplotlib name)
 MARKERS = [("★ Star", '*'), ("▲ Triangle up", '^'), ("▼ Triangle down", 'v'),
@@ -137,7 +145,7 @@ class SurveyData:
         self.fold_bin_size: float = DEFAULT_BIN_SIZE
         self.offset_thresholds: Optional[tuple] = None  # (near_max_m, far_min_m, far_max_m)
 
-        # Loaded / stacked fold maps (Fold tab)
+        # Loaded / stacked fold maps (Tools tab)
         # Each is {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray}
         self.fold_map_A: Optional[dict] = None
         self.fold_map_B: Optional[dict] = None
@@ -718,7 +726,8 @@ class MapCanvas(FigureCanvasQTAgg):
     Embedded matplotlib canvas with interactive digitizing support.
 
     Modes:
-        'pan'            - default pan/zoom (matplotlib toolbar handles this)
+        'pan'            - drag to move the map (matplotlib handles the drag)
+        'zoom_box'       - drag a box to zoom in (matplotlib handles the drag)
         'source_line'    - click many vertices, right-click / double-click to finish
         'receiver_line'  - same as source_line
         'source_point'   - each left-click places one source point immediately
@@ -757,7 +766,7 @@ class MapCanvas(FigureCanvasQTAgg):
         # Delete-mode hover state
         self._hover_artist = None
         self._hover_data = None   # SurveyData reference set by main window
-        self._del_src: bool = True   # delete target, set from the Design tab
+        self._del_src: bool = True   # delete target, set in Survey Design > Delete
         self._del_rec: bool = True
 
         # delete_rect drag state
@@ -798,6 +807,11 @@ class MapCanvas(FigureCanvasQTAgg):
         self.mpl_connect('motion_notify_event',  self._on_mouse_move)
         self.mpl_connect('scroll_event',         self._on_scroll)
 
+    def set_cursor(self, cursor):
+        # matplotlib may only pick the cursor while it handles the mouse
+        if getattr(self, 'mode', 'pan') in NAV_MODES:
+            super().set_cursor(cursor)
+
     def set_mode(self, mode: str):
         self.mode = mode
         if mode == 'pan':
@@ -833,7 +847,7 @@ class MapCanvas(FigureCanvasQTAgg):
     def _on_mouse_press(self, event):
         if event.inaxes != self.ax or event.xdata is None:
             return
-        if self.mode == 'pan':
+        if self.mode in NAV_MODES:
             return
 
         x, y = event.xdata, event.ydata
@@ -1385,6 +1399,8 @@ class SeismicSurveyDesigner(QMainWindow):
         self._shapefile_paths: list = []
         self._build_ui()
         self._connect_signals()
+        self._reset_history()
+        self._update_statistics()
         self.setWindowTitle("Seismic Survey Designer")
         self.resize(1500, 950)
 
@@ -1393,17 +1409,24 @@ class SeismicSurveyDesigner(QMainWindow):
     # ----------------------------------------------------------
 
     def _build_ui(self):
-        self._build_menubar()
-        self._build_toolbar()
+        self._build_actions()
 
         central = QWidget()
         self.setCentralWidget(central)
-        root = QHBoxLayout(central)
+        root = QVBoxLayout(central)
         root.setContentsMargins(4, 4, 4, 4)
 
-        splitter = QSplitter(Qt.Horizontal)
+        self._main_tabs = QTabBar()
+        self._main_tabs.setExpanding(False)
+        self._main_tabs.setDrawBase(False)
+        self._main_tabs.setStyleSheet(
+            "QTabBar::tab {padding:7px 20px; margin-right:2px; border-radius:3px;"
+            " background:#dbe5f1; color:#223;}"
+            "QTabBar::tab:selected {background:#3d6ea5; color:white;}")
+        root.addWidget(self._main_tabs)
 
-        self._sidebar = self._build_left_sidebar()
+        splitter = QSplitter(Qt.Horizontal)
+        self._sidebar = self._build_sidebar()
         self._sidebar.setMaximumWidth(560)
         splitter.addWidget(self._sidebar)
 
@@ -1412,171 +1435,144 @@ class SeismicSurveyDesigner(QMainWindow):
         map_layout.setContentsMargins(0, 0, 0, 0)
         map_layout.setSpacing(0)
         self.canvas = MapCanvas()
+        # Never shown: it does the pan / zoom-box / save work for our own buttons
         self._mpl_toolbar = NavigationToolbar2QT(self.canvas, map_container)
-        map_layout.addWidget(self._mpl_toolbar)
-        map_layout.addWidget(self.canvas)
+        self._mpl_toolbar.hide()
+        map_layout.addWidget(self._build_map_strip())
+        map_layout.addWidget(self.canvas, 1)
         splitter.addWidget(map_container)
 
         splitter.setCollapsible(0, False)
         splitter.setStretchFactor(1, 1)     # extra width goes to the map
         splitter.setSizes([350, 1150])
-        root.addWidget(splitter)
+        root.addWidget(splitter, 1)
 
         # Status bar
-        self._status_lbl = QLabel("Ready — load GIS files or CSV to begin")
+        self._status_lbl = QLabel("Ready — import maps or survey points in the File tab to begin")
         self._coord_lbl = QLabel("X: ---  Y: ---")
         self._coord_lbl.setMinimumWidth(180)
         self.statusBar().addWidget(self._status_lbl, 1)
         self.statusBar().addPermanentWidget(self._coord_lbl)
 
-    def _build_menubar(self):
-        mb = self.menuBar()
-        file_menu = mb.addMenu("File")
-        file_menu.addAction("Load GeoTIFF",     self.on_load_geotiff)
-        file_menu.addAction("Load Shapefile",   self.on_load_shapefile)
-        file_menu.addAction("Load Source CSV",  self.on_load_source_csv)
-        file_menu.addAction("Load Receiver CSV",self.on_load_receiver_csv)
-        file_menu.addSeparator()
-        file_menu.addAction("Save Session",     self.on_save_session)
-        file_menu.addAction("Load Session",     self.on_load_session)
-        file_menu.addSeparator()
-        file_menu.addAction("Export Sources CSV",   self.on_export_sources)
-        file_menu.addAction("Export Receivers CSV", self.on_export_receivers)
-        file_menu.addSeparator()
-        file_menu.addAction("Exit", self.close)
+        self._set_nav_tool('pan')
 
-    def _build_toolbar(self):
-        tb = QToolBar("Digitize Tools")
-        tb.setIconSize(QSize(18, 18))
-        self.addToolBar(tb)
+    def _build_actions(self):
+        """Create every tool action. They belong to the window, so the keyboard
+        shortcuts work whichever tab is open."""
+        self._action_group = QActionGroup(self)
+        self._action_group.setExclusive(True)
 
-        grp = QActionGroup(self)
-        grp.setExclusive(True)
+        def make(text, key, tip, mode=False):
+            act = QAction(text, self)
+            act.setToolTip(f"{tip}  [{key}]" if key else tip)
+            if key:
+                act.setShortcut(key)
+            if mode:
+                act.setCheckable(True)
+                self._action_group.addAction(act)
+            self.addAction(act)
+            return act
 
-        self._act_pan = QAction("✋ Pan", self)
-        self._act_pan.setCheckable(True)
+        # Map tools
+        self._act_pan = make("✋ Pan", "P", "Drag the map to move it", mode=True)
         self._act_pan.setChecked(True)
-        self._act_pan.setToolTip("Pan / Select  [P]")
-        self._act_pan.setShortcut("P")
-        grp.addAction(self._act_pan); tb.addAction(self._act_pan)
+        self._act_zoom_box = make("🔍 Zoom box", "Z", "Drag a box to zoom in", mode=True)
+        self._act_zoom_out = make("🔍- Zoom out", "-", "Zoom out one step")
+        self._act_zoom_full = make("⛶ Fit all", "F", "Fit the view to all data")
+        self._act_undo = make("↩ Undo", "Ctrl+Z", "")
+        self._act_redo = make("↪ Redo", "Ctrl+Y", "")
+        self._act_redo.setShortcuts(["Ctrl+Y", "Ctrl+Shift+Z"])
+        self._act_save_img = make("💾 Save image", "", "Save the map as a picture")
 
-        tb.addSeparator()
+        # Survey Design: add
+        self._act_src_line = make("✦ Source line", "S",
+                                  "Click along the line, right-click to finish", mode=True)
+        self._act_rec_line = make("▲ Receiver line", "R",
+                                  "Click along the line, right-click to finish", mode=True)
+        self._act_src_pt = make("✦ Single source", "Shift+S",
+                                "Each click places one source", mode=True)
+        self._act_rec_pt = make("▲ Single receiver", "Shift+R",
+                                "Each click places one receiver", mode=True)
 
-        self._act_src_line = QAction("✦ +SrcLine", self)
-        self._act_src_line.setCheckable(True)
-        self._act_src_line.setToolTip("Add Source Line  [S]  — click many vertices, right-click to finish")
-        self._act_src_line.setShortcut("S")
-        grp.addAction(self._act_src_line); tb.addAction(self._act_src_line)
+        # Survey Design: delete
+        self._act_del_pt = make("✕ One point", "D", "Click a point to delete it", mode=True)
+        self._act_del_line = make("✂ Whole line", "L",
+                                  "Click any point of a line to delete the whole line", mode=True)
+        self._act_del_rect = make("⬚ In a box", "B",
+                                  "Drag a box; the points inside are deleted", mode=True)
+        self._act_del_poly = make("⬠ In a polygon", "Shift+B",
+                                  "Click the corners, right-click to close; "
+                                  "the points inside are deleted", mode=True)
+        self._act_del_selected = make("Delete Selected", "Del",
+                                      "Delete the item selected in the lines list")
 
-        self._act_rec_line = QAction("▲ +RecLine", self)
-        self._act_rec_line.setCheckable(True)
-        self._act_rec_line.setToolTip("Add Receiver Line  [R]  — click many vertices, right-click to finish")
-        self._act_rec_line.setShortcut("R")
-        grp.addAction(self._act_rec_line); tb.addAction(self._act_rec_line)
-
-        tb.addSeparator()
-
-        self._act_src_pt = QAction("✦ +SrcPt", self)
-        self._act_src_pt.setCheckable(True)
-        self._act_src_pt.setToolTip("Add Arbitrary Source Point  [Shift+S]  — each click places one point")
-        self._act_src_pt.setShortcut("Shift+S")
-        grp.addAction(self._act_src_pt); tb.addAction(self._act_src_pt)
-
-        self._act_rec_pt = QAction("▲ +RecPt", self)
-        self._act_rec_pt.setCheckable(True)
-        self._act_rec_pt.setToolTip("Add Arbitrary Receiver Point  [Shift+R]  — each click places one point")
-        self._act_rec_pt.setShortcut("Shift+R")
-        grp.addAction(self._act_rec_pt); tb.addAction(self._act_rec_pt)
-
-        tb.addSeparator()
-        self._act_del_pt = QAction("✕ DelPt", self)
-        self._act_del_pt.setCheckable(True)
-        self._act_del_pt.setToolTip(
-            "Delete Point  [D]  — click any point on the map to remove it")
-        self._act_del_pt.setShortcut("D")
-        grp.addAction(self._act_del_pt); tb.addAction(self._act_del_pt)
-
-        self._act_del_line = QAction("✂ DelLine", self)
-        self._act_del_line.setCheckable(True)
-        self._act_del_line.setToolTip(
-            "Delete Line  [L]  — click any point of a line to remove the whole line\n"
-            "(target set in the Design tab)")
-        self._act_del_line.setShortcut("L")
-        grp.addAction(self._act_del_line); tb.addAction(self._act_del_line)
-
-        self._act_del_rect = QAction("⬚ DelRect", self)
-        self._act_del_rect.setCheckable(True)
-        self._act_del_rect.setToolTip(
-            "Delete by Rectangle  [B]  — drag a box; points inside are removed\n"
-            "(target set in the Design tab)")
-        self._act_del_rect.setShortcut("B")
-        grp.addAction(self._act_del_rect); tb.addAction(self._act_del_rect)
-
-        self._act_del_poly = QAction("⬠ DelPoly", self)
-        self._act_del_poly.setCheckable(True)
-        self._act_del_poly.setToolTip(
-            "Delete by Polygon  [Shift+B]  — click vertices, right-click to close;\n"
-            "points inside are removed (target set in the Design tab)")
-        self._act_del_poly.setShortcut("Shift+B")
-        grp.addAction(self._act_del_poly); tb.addAction(self._act_del_poly)
-
-        tb.addSeparator()
-
-        self._act_undo = QAction("↩ Undo Vertex", self)
-        self._act_undo.setToolTip("Undo Last Vertex  [Ctrl+Z]")
-        self._act_undo.setShortcut("Ctrl+Z")
-        tb.addAction(self._act_undo)
-
-        self._act_del_last = QAction("🗑 Del Last Line", self)
-        self._act_del_last.setToolTip("Delete Last Digitized Line  [Del]")
-        self._act_del_last.setShortcut("Del")
-        tb.addAction(self._act_del_last)
-
-        tb.addSeparator()
-
-        self._act_zoom_full = QAction("⛶ Fit All", self)
-        self._act_zoom_full.setToolTip("Fit view to all data  [F]")
-        self._act_zoom_full.setShortcut("F")
-        tb.addAction(self._act_zoom_full)
-
-        self._act_zoom_out = QAction("🔍- Step Out", self)
-        self._act_zoom_out.setToolTip("Zoom out one step  [-]")
-        self._act_zoom_out.setShortcut("-")
-        tb.addAction(self._act_zoom_out)
-
-        tb.addSeparator()
-
-        self._act_set_home = QAction("📌 Set Home", self)
-        self._act_set_home.setToolTip("Save current view as Home extent")
-        tb.addAction(self._act_set_home)
-
-        self._act_go_home = QAction("🏠 Home", self)
-        self._act_go_home.setToolTip("Restore saved Home extent  [H]")
-        self._act_go_home.setShortcut("H")
-        tb.addAction(self._act_go_home)
-
-        tb.addSeparator()
-
-        self._act_bin_grid = QAction("⊞ Bin Grid", self)
+        # Display
+        self._act_set_home = make("📌 Set Home", "", "Remember the current view")
+        self._act_go_home = make("🏠 Go to Home", "H", "Return to the remembered view")
+        self._act_bin_grid = make("Bin grid", "G", "Show or hide the bin grid")
         self._act_bin_grid.setCheckable(True)
-        self._act_bin_grid.setToolTip("Toggle CMP bin grid display  [G]")
-        self._act_bin_grid.setShortcut("G")
-        tb.addAction(self._act_bin_grid)
 
-        self._action_group = grp
+    def _build_map_strip(self) -> QToolBar:
+        """Small bar above the map with the tools needed in every tab."""
+        tb = QToolBar()
+        for group in [(self._act_pan, self._act_zoom_box, self._act_zoom_out, self._act_zoom_full),
+                      (self._act_undo, self._act_redo),
+                      (self._act_save_img,)]:
+            if tb.actions():
+                tb.addSeparator()
+            tb.addActions(group)
+        tb.setStyleSheet("QToolButton {padding:4px 8px;}" + self._CHECKED_STYLE)
+        return tb
 
-    def _build_left_sidebar(self) -> QWidget:
-        """Tabs follow the order of the work: load, design, check fold, report."""
-        tabs = QTabWidget()
+    _CHECKED_STYLE = "QToolButton:checked {background:#3d6ea5; color:white; border-radius:3px;}"
+
+    def _tool_button(self, act: QAction) -> QToolButton:
+        """Full-width sidebar button for a toolbar-style action."""
+        b = QToolButton()
+        b.setDefaultAction(act)
+        b.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        b.setMinimumHeight(self.fontMetrics().height() + 12)
+        if act.isCheckable():
+            b.setStyleSheet(self._CHECKED_STYLE)
+        return b
+
+    def _build_sidebar(self) -> QStackedWidget:
+        """One sidebar page per general tab."""
+        stack = QStackedWidget()
         for name, page, tip in [
-            ("Data",    self._build_data_tab(),    "Load maps and survey points"),
-            ("Design",  self._build_design_tab(),  "Draw, infill and delete sources and receivers"),
-            ("Fold",    self._build_fold_tab(),    "Calculate, choose and stack fold maps"),
-            ("Display", self._build_display_tab(), "Show/hide layers, symbols and fold colours"),
-            ("Report",  self._build_report_tab(),  "Statistics and all CSV exports"),
+            ("File",          self._build_file_tab(),    "Sessions, import, export"),
+            ("Display",       self._build_display_tab(), "Layers, symbols, colours, saved view"),
+            ("Survey Design", self._build_design_tab(),  "Add, infill and delete sources and receivers"),
+            ("Tools",         self._build_tools_tab(),   "Fold map, offsets and statistics"),
+            ("Help",          QWidget(),                 "Nothing here yet"),
         ]:
-            tabs.setTabToolTip(tabs.addTab(self._scrollable(page), name), tip)
-        return tabs
+            self._main_tabs.setTabToolTip(self._main_tabs.addTab(name), tip)
+            stack.addWidget(self._scrollable(page))
+        self._main_tabs.currentChanged.connect(stack.setCurrentIndex)
+        return stack
+
+    def _open_section(self, tab: int, section: Optional[int] = None):
+        """Show a general tab and, in Survey Design, one of its sections."""
+        self._main_tabs.setCurrentIndex(tab)
+        if section is not None:
+            self._design_box.setCurrentIndex(section)
+
+    def _make_sections(self, pages: list) -> QToolBox:
+        """Fold-out sections from [(title, page), ...]; one is open at a time."""
+        box = QToolBox()
+        box.setStyleSheet(
+            "QToolBox::tab {background:#dbe5f1; color:#223; border:1px solid #b8c6d8;"
+            " border-radius:3px; padding-left:6px;}"
+            "QToolBox::tab:selected {background:#3d6ea5; color:white; font-weight:bold;}")
+        for title, page in pages:
+            box.addItem(page, title)
+        # Room for the tallest page, so only the tab scrolls and never a page inside it
+        box.setMinimumSize(
+            max(p.minimumSizeHint().width() for _, p in pages),
+            max(p.sizeHint().height() for _, p in pages)
+            + len(pages) * (self.fontMetrics().height() + 16))
+        return box
 
     def _scrollable(self, page: QWidget) -> QScrollArea:
         """Wrap a tab page so it scrolls on small screens."""
@@ -1604,18 +1600,23 @@ class SeismicSurveyDesigner(QMainWindow):
             return True
         return super().eventFilter(obj, event)
 
-    # ---------- Data Tab ----------
+    # ---------- File Tab ----------
 
-    def _build_data_tab(self) -> QWidget:
+    def _build_file_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
 
-        # GIS group
-        gis = QGroupBox("GIS Layers")
-        gl = QVBoxLayout(gis)
+        ses = QGroupBox("Session")
+        sr = QHBoxLayout(ses)
+        self._btn_save_session = QPushButton("Save Session")
+        self._btn_load_session = QPushButton("Load Session")
+        sr.addWidget(self._btn_save_session); sr.addWidget(self._btn_load_session)
+        lay.addWidget(ses)
 
+        imp = QGroupBox("Import")
+        gl = QVBoxLayout(imp)
         r1 = QHBoxLayout()
         self._btn_load_tiff = QPushButton("Load GeoTIFF")
         self._btn_clear_tiff = QPushButton("Clear")
@@ -1627,17 +1628,45 @@ class SeismicSurveyDesigner(QMainWindow):
         self._tiff_label.setStyleSheet("color:gray;font-size:9pt;")
         gl.addWidget(self._tiff_label)
 
+        r2 = QHBoxLayout()
+        self._btn_load_shp = QPushButton("Load Shapefile")
+        self._btn_clear_shp = QPushButton("Clear All")
+        r2.addWidget(self._btn_load_shp); r2.addWidget(self._btn_clear_shp)
+        gl.addLayout(r2)
+
+        self._shp_label = QLabel("No shapefiles loaded")
+        self._shp_label.setWordWrap(True)
+        self._shp_label.setStyleSheet("color:gray;font-size:9pt;")
+        gl.addWidget(self._shp_label)
+
+        self._btn_load_src = QPushButton("Load Source CSV")
+        gl.addWidget(self._btn_load_src)
+        self._src_csv_lbl = QLabel("No source CSV loaded")
+        self._src_csv_lbl.setWordWrap(True)
+        self._src_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
+        gl.addWidget(self._src_csv_lbl)
+
+        self._btn_load_rec = QPushButton("Load Receiver CSV")
+        gl.addWidget(self._btn_load_rec)
+        self._rec_csv_lbl = QLabel("No receiver CSV loaded")
+        self._rec_csv_lbl.setWordWrap(True)
+        self._rec_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
+        gl.addWidget(self._rec_csv_lbl)
+        lay.addWidget(imp)
+
+        ms = QGroupBox("Map Settings")
+        ml = QVBoxLayout(ms)
         epsg_row = QHBoxLayout()
-        epsg_row.addWidget(QLabel("CRS EPSG:"))
+        epsg_row.addWidget(QLabel("Coordinate system (EPSG):"))
         self._epsg_edit = QLineEdit(str(DEFAULT_EPSG))
         self._epsg_edit.setMaximumWidth(90)
         self._epsg_edit.setToolTip("EPSG code for the project coordinate system")
         epsg_row.addWidget(self._epsg_edit)
         epsg_row.addStretch()
-        gl.addLayout(epsg_row)
+        ml.addLayout(epsg_row)
 
         dpi_row = QHBoxLayout()
-        dpi_row.addWidget(QLabel("Raster DPI:"))
+        dpi_row.addWidget(QLabel("Raster detail (DPI):"))
         self._raster_dpi_spin = QSpinBox()
         self._raster_dpi_spin.setRange(50, 600)
         self._raster_dpi_spin.setSingleStep(50)
@@ -1651,55 +1680,31 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_apply_raster_dpi = QPushButton("Apply")
         dpi_row.addWidget(self._btn_apply_raster_dpi)
         dpi_row.addStretch()
-        gl.addLayout(dpi_row)
+        ml.addLayout(dpi_row)
+        lay.addWidget(ms)
 
-        r2 = QHBoxLayout()
-        self._btn_load_shp = QPushButton("Load Shapefile")
-        self._btn_clear_shp = QPushButton("Clear All")
-        r2.addWidget(self._btn_load_shp); r2.addWidget(self._btn_clear_shp)
-        gl.addLayout(r2)
+        exp = QGroupBox("Export (CSV)")
+        el = QVBoxLayout(exp)
+        er = QHBoxLayout()
+        self._btn_exp_src = QPushButton("Sources")
+        self._btn_exp_rec = QPushButton("Receivers")
+        er.addWidget(self._btn_exp_src); er.addWidget(self._btn_exp_rec)
+        el.addLayout(er)
+        fr = QHBoxLayout()
+        self._export_fold_combo = QComboBox()
+        self._export_fold_combo.addItems(["Full Offset", "Near Offset", "Mid Offset", "Far Offset"])
+        self._btn_export_fold = QPushButton("Fold Map")
+        fr.addWidget(self._export_fold_combo); fr.addWidget(self._btn_export_fold)
+        el.addLayout(fr)
+        lay.addWidget(exp)
 
-        self._shp_label = QLabel("No shapefiles loaded")
-        self._shp_label.setWordWrap(True)
-        self._shp_label.setStyleSheet("color:gray;font-size:9pt;")
-        gl.addWidget(self._shp_label)
-
-        snap_row = QHBoxLayout()
-        snap_row.addWidget(QLabel("Snap layer:"))
-        self._snap_combo = QComboBox()
-        self._snap_combo.addItem("(none)")
-        snap_row.addWidget(self._snap_combo)
-        gl.addLayout(snap_row)
-
-        self._btn_set_snap = QPushButton("Set as Snap Layer")
-        gl.addWidget(self._btn_set_snap)
-
-        lay.addWidget(gis)
-
-        # CSV group
-        csv = QGroupBox("Survey Points (CSV — comma delimited)")
-        cl = QVBoxLayout(csv)
-
-        self._btn_load_src = QPushButton("Load Source CSV")
-        cl.addWidget(self._btn_load_src)
-        self._src_csv_lbl = QLabel("No source CSV loaded")
-        self._src_csv_lbl.setWordWrap(True)
-        self._src_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
-        cl.addWidget(self._src_csv_lbl)
-
-        self._btn_load_rec = QPushButton("Load Receiver CSV")
-        cl.addWidget(self._btn_load_rec)
-        self._rec_csv_lbl = QLabel("No receiver CSV loaded")
-        self._rec_csv_lbl.setWordWrap(True)
-        self._rec_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
-        cl.addWidget(self._rec_csv_lbl)
-
-        lay.addWidget(csv)
+        self._btn_exit = QPushButton("Exit")
+        lay.addWidget(self._btn_exit)
 
         lay.addStretch()
         return w
 
-    # ---------- Design Tab ----------
+    # ---------- Survey Design Tab ----------
 
     def _build_design_tab(self) -> QWidget:
         w = QWidget()
@@ -1707,33 +1712,44 @@ class SeismicSurveyDesigner(QMainWindow):
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
 
-        self._design_box = QToolBox()
-        self._design_box.setStyleSheet(
-            "QToolBox::tab {background:#dbe5f1; color:#223; border:1px solid #b8c6d8;"
-            " border-radius:3px; padding-left:6px;}"
-            "QToolBox::tab:selected {background:#3d6ea5; color:white; font-weight:bold;}")
-        pages = [(self._build_draw_page(),   "Draw lines"),
-                 (self._build_infill_page(), "Infill sources"),
-                 (self._build_delete_page(), "Delete")]
-        for page, name in pages:
-            self._design_box.addItem(page, name)
-        # Room for the tallest page, so only the tab scrolls and never a page inside it
-        self._design_box.setMinimumSize(
-            max(p.minimumSizeHint().width() for p, _ in pages),
-            max(p.sizeHint().height() for p, _ in pages)
-            + len(pages) * (self.fontMetrics().height() + 16))
+        self._design_box = self._make_sections([      # order = SEC_* constants
+            ("Add sources and receivers", self._build_add_page()),
+            ("Snap to road",              self._build_snap_page()),
+            ("Infill sources",            self._build_infill_page()),
+            ("Delete",                    self._build_delete_page()),
+        ])
         lay.addWidget(self._design_box, 1)
         lay.addWidget(self._build_lines_group())
         return w
 
-    def _build_draw_page(self) -> QWidget:
+    def _build_add_page(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
 
+        add = QGroupBox("Add")
+        pl = QVBoxLayout(add)
+        ag = QGridLayout()
+        for i, act in enumerate([self._act_src_line, self._act_rec_line,
+                                 self._act_src_pt, self._act_rec_pt]):
+            ag.addWidget(self._tool_button(act), i // 2, i % 2)
+        pl.addLayout(ag)
+        self._vtx_lbl = QLabel("Vertices: 0")
+        pl.addWidget(self._vtx_lbl)
+        hint = QLabel("Left-click: add vertex  |  Right-click or double-click: finish")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:gray;font-size:9pt;")
+        pl.addWidget(hint)
+        pr = QHBoxLayout()
+        self._btn_finish = QPushButton("Finish Line")
+        self._btn_cancel = QPushButton("Cancel")
+        pr.addWidget(self._btn_finish); pr.addWidget(self._btn_cancel)
+        pl.addLayout(pr)
+        lay.addWidget(add)
+
         # Separate intervals for source and receiver
-        intv = QGroupBox("Line Interval Settings")
+        intv = QGroupBox("Line Settings")
         il = QVBoxLayout(intv)
 
         sr = QHBoxLayout()
@@ -1756,13 +1772,33 @@ class SeismicSurveyDesigner(QMainWindow):
         rr.addWidget(self._rec_intv)
         il.addLayout(rr)
 
+        self._chk_smooth = QCheckBox("Smooth free-hand line before spacing")
+        self._chk_smooth.setChecked(True)
+        self._chk_smooth.setToolTip(
+            "When snap is OFF, round sharp mouse-clicked corners before placing\n"
+            "points so the line follows a smooth curve. Ignored when snapping.")
+        il.addWidget(self._chk_smooth)
         lay.addWidget(intv)
 
-        # Snap settings
-        snap = QGroupBox("Snap Settings")
+        lay.addStretch()
+        return w
+
+    def _build_snap_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        snap = QGroupBox("Snap to Road / Track")
         sl = QVBoxLayout(snap)
-        self._chk_snap = QCheckBox("Enable Snap to Road / Track")
+        self._chk_snap = QCheckBox("Snap new lines and points")
         sl.addWidget(self._chk_snap)
+        snap_row = QHBoxLayout()
+        snap_row.addWidget(QLabel("Snap layer:"))
+        self._snap_combo = QComboBox()
+        self._snap_combo.addItem("(none)")
+        snap_row.addWidget(self._snap_combo)
+        sl.addLayout(snap_row)
         sd_row = QHBoxLayout()
         sd_row.addWidget(QLabel("Max Snap Distance (m):"))
         self._snap_dist = QDoubleSpinBox()
@@ -1771,39 +1807,21 @@ class SeismicSurveyDesigner(QMainWindow):
         self._snap_dist.setSingleStep(10.0); self._snap_dist.setDecimals(1)
         sd_row.addWidget(self._snap_dist)
         sl.addLayout(sd_row)
-        self._chk_smooth = QCheckBox("Smooth free-hand line before spacing")
-        self._chk_smooth.setChecked(True)
-        self._chk_smooth.setToolTip(
-            "When snap is OFF, round sharp mouse-clicked corners before placing\n"
-            "points so the line follows a smooth curve. Ignored when snapping.")
-        sl.addWidget(self._chk_smooth)
-        lay.addWidget(snap)
-
-        # In-progress line
-        prog = QGroupBox("Current Line (in progress)")
-        pl = QVBoxLayout(prog)
-        self._vtx_lbl = QLabel("Vertices: 0")
-        pl.addWidget(self._vtx_lbl)
-        hint = QLabel("Left-click: add vertex  |  Right-click or double-click: finish")
+        hint = QLabel("Import a road shapefile in the File tab, then choose it here as the snap layer.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:gray;font-size:9pt;")
-        pl.addWidget(hint)
-        pr = QHBoxLayout()
-        self._btn_finish = QPushButton("Finish Line")
-        self._btn_cancel = QPushButton("Cancel")
-        pr.addWidget(self._btn_finish); pr.addWidget(self._btn_cancel)
-        pl.addLayout(pr)
-        lay.addWidget(prog)
+        sl.addWidget(hint)
+        lay.addWidget(snap)
 
         lay.addStretch()
         return w
 
     def _build_lines_group(self) -> QGroupBox:
-        """List of digitized lines and points, always visible in the Design tab."""
+        """List of digitized lines and points, always visible in Survey Design."""
         lst = QGroupBox("Digitized Lines && Points")
         ll = QVBoxLayout(lst)
         self._lines_list = QListWidget()
-        self._lines_list.setMaximumHeight(150)
+        self._lines_list.setMaximumHeight(130)
         self._lines_list.setToolTip("Click to select  |  Double-click to delete")
         ll.addWidget(self._lines_list)
         del_row = QHBoxLayout()
@@ -1875,13 +1893,9 @@ class SeismicSurveyDesigner(QMainWindow):
         dl.addLayout(tr)
         dl.addWidget(QLabel("How to delete:"))
         br = QGridLayout()
-        for i, (text, act) in enumerate([
-                ("✕ One point", self._act_del_pt), ("✂ Whole line", self._act_del_line),
-                ("⬚ In a box", self._act_del_rect), ("⬠ In a polygon", self._act_del_poly)]):
-            b = QPushButton(text)
-            b.setToolTip(act.toolTip())
-            b.clicked.connect(act.trigger)
-            br.addWidget(b, i // 2, i % 2)
+        for i, act in enumerate([self._act_del_pt, self._act_del_line,
+                                 self._act_del_rect, self._act_del_poly]):
+            br.addWidget(self._tool_button(act), i // 2, i % 2)
         dl.addLayout(br)
         hint = QLabel("Point / line: click it on the map.  Box: drag.  "
                       "Polygon: click the corners, right-click to close.\n"
@@ -1894,16 +1908,30 @@ class SeismicSurveyDesigner(QMainWindow):
         lay.addStretch()
         return w
 
-    # ---------- Fold Tab ----------
+    # ---------- Tools Tab ----------
 
-    def _build_fold_tab(self) -> QWidget:
+    def _build_tools_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
 
-        # Fold settings
-        fs = QGroupBox("Fold Settings")
+        self._tools_box = self._make_sections([
+            ("Fold map",       self._build_fold_page()),
+            ("Offset classes", self._build_offset_page()),
+            ("Compare maps",   self._build_compare_page()),
+            ("Statistics",     self._build_stats_page()),
+        ])
+        lay.addWidget(self._tools_box, 1)
+        return w
+
+    def _build_fold_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        fs = QGroupBox("Fold Map")
         fl = QVBoxLayout(fs)
         br = QHBoxLayout()
         br.addWidget(QLabel("Bin Size (m):"))
@@ -1915,9 +1943,29 @@ class SeismicSurveyDesigner(QMainWindow):
         fl.addLayout(br)
         self._btn_calc = QPushButton("Calculate Fold Map")
         fl.addWidget(self._btn_calc)
+        ofr = QHBoxLayout()
+        ofr.addWidget(QLabel("Show offsets:"))
+        self._fold_type_combo = QComboBox()
+        self._fold_type_combo.addItems(["Full Offset", "Near Offset", "Mid Offset", "Far Offset"])
+        self._fold_type_combo.setToolTip("Applies to the calculated survey fold")
+        ofr.addWidget(self._fold_type_combo, 1)
+        fl.addLayout(ofr)
+        hint = QLabel("Recalculate after changing the survey. "
+                      "Show/hide and colours are in the Display tab.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:gray;font-size:9pt;")
+        fl.addWidget(hint)
         lay.addWidget(fs)
 
-        # Offset classification
+        lay.addStretch()
+        return w
+
+    def _build_offset_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
         oc = QGroupBox("Offset Classification")
         ol = QVBoxLayout(oc)
         self._rad_auto   = QRadioButton("Auto  (split offsets into thirds)")
@@ -1957,38 +2005,17 @@ class SeismicSurveyDesigner(QMainWindow):
         ol.addWidget(self._btn_apply_offset)
         lay.addWidget(oc)
 
-        # Fold display
-        fd = QGroupBox("Fold Map Display")
-        fdl = QVBoxLayout(fd)
+        lay.addStretch()
+        return w
 
-        self._rad_src_survey   = QRadioButton("Survey Fold (calculated)")
-        self._rad_src_A        = QRadioButton("Map A")
-        self._rad_src_B        = QRadioButton("Map B")
-        self._rad_src_stacked  = QRadioButton("Stacked A + B")
-        self._rad_src_survey.setChecked(True)
-        for rb in [self._rad_src_survey, self._rad_src_A,
-                   self._rad_src_B, self._rad_src_stacked]:
-            fdl.addWidget(rb)
-        ofr = QHBoxLayout()
-        ofr.addWidget(QLabel("Offsets:"))
-        self._fold_type_combo = QComboBox()
-        self._fold_type_combo.addItems(["Full Offset", "Near Offset", "Mid Offset", "Far Offset"])
-        self._fold_type_combo.setToolTip("Applies to the calculated survey fold")
-        ofr.addWidget(self._fold_type_combo, 1)
-        fdl.addLayout(ofr)
+    def _build_compare_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
 
-        sr2 = QHBoxLayout()
-        self._btn_show_fold = QPushButton("Show Fold")
-        self._btn_hide_fold = QPushButton("Hide Fold")
-        sr2.addWidget(self._btn_show_fold); sr2.addWidget(self._btn_hide_fold)
-        fdl.addLayout(sr2)
-
-        lay.addWidget(fd)
-
-        # ---- Load group ----
-        lg = QGroupBox("Compare / Stack Two Fold Maps")
+        lg = QGroupBox("Load and Stack")
         ll = QVBoxLayout(lg)
-
         la_row = QHBoxLayout()
         self._btn_load_fold_A = QPushButton("Load Map A")
         la_row.addWidget(self._btn_load_fold_A)
@@ -2011,7 +2038,36 @@ class SeismicSurveyDesigner(QMainWindow):
         ll.addWidget(self._btn_stack_folds)
         lay.addWidget(lg)
 
+        fd = QGroupBox("Map to Show")
+        fdl = QVBoxLayout(fd)
+        self._rad_src_survey   = QRadioButton("Survey Fold (calculated)")
+        self._rad_src_A        = QRadioButton("Map A")
+        self._rad_src_B        = QRadioButton("Map B")
+        self._rad_src_stacked  = QRadioButton("Stacked A + B")
+        self._rad_src_survey.setChecked(True)
+        for rb in [self._rad_src_survey, self._rad_src_A,
+                   self._rad_src_B, self._rad_src_stacked]:
+            fdl.addWidget(rb)
+        lay.addWidget(fd)
+
         lay.addStretch()
+        return w
+
+    def _build_stats_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        self._stats_text = QTextEdit()
+        self._stats_text.setReadOnly(True)
+        self._stats_text.setFont(QFont("Courier New", 10))
+        self._stats_text.setLineWrapMode(QTextEdit.NoWrap)
+        self._stats_text.setMinimumHeight(300)
+        lay.addWidget(self._stats_text, 1)
+
+        self._btn_refresh = QPushButton("Refresh Statistics")
+        lay.addWidget(self._btn_refresh)
         return w
 
     # ---------- Display Tab ----------
@@ -2029,10 +2085,11 @@ class SeismicSurveyDesigner(QMainWindow):
         self._chk_rast     = QCheckBox("Raster (GeoTIFF)");           self._chk_rast.setChecked(True)
         self._chk_vec      = QCheckBox("Vectors (shapefiles)");          self._chk_vec.setChecked(True)
         self._chk_bin_grid = QCheckBox("Bin grid");         self._chk_bin_grid.setChecked(False)
-        for c in [self._chk_src, self._chk_rec, self._chk_rast, self._chk_vec, self._chk_bin_grid]:
+        self._chk_fold     = QCheckBox("Fold map")
+        self._chk_fold.setToolTip("Calculate or load a fold map in the Tools tab first")
+        for c in [self._chk_src, self._chk_rec, self._chk_rast, self._chk_vec,
+                  self._chk_bin_grid, self._chk_fold]:
             dl.addWidget(c)
-        self._btn_fit = QPushButton("Fit View to Data")
-        dl.addWidget(self._btn_fit)
         lay.addWidget(disp)
 
         # Station symbols
@@ -2087,6 +2144,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_reset_style = QPushButton("Reset Symbols and Colours")
         lay.addWidget(self._btn_reset_style)
 
+        hv = QGroupBox("Saved View")
+        hr = QHBoxLayout(hv)
+        hr.addWidget(self._tool_button(self._act_set_home))
+        hr.addWidget(self._tool_button(self._act_go_home))
+        lay.addWidget(hv)
+
         self._set_style_widgets(DEFAULT_STYLE)
         lay.addStretch()
         return w
@@ -2103,54 +2166,14 @@ class SeismicSurveyDesigner(QMainWindow):
         grid.addWidget(size, row, 2)
         return combo, size
 
-    # ---------- Report Tab ----------
-
-    def _build_report_tab(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(5)
-
-        self._stats_text = QTextEdit()
-        self._stats_text.setReadOnly(True)
-        self._stats_text.setFont(QFont("Courier New", 10))
-        self._stats_text.setLineWrapMode(QTextEdit.NoWrap)
-        self._stats_text.setMinimumHeight(300)
-        lay.addWidget(self._stats_text, 1)
-
-        self._btn_refresh = QPushButton("Refresh Statistics")
-        lay.addWidget(self._btn_refresh)
-
-        exp = QGroupBox("Export Survey Points")
-        el = QVBoxLayout(exp)
-        self._btn_exp_src = QPushButton("Export Sources CSV")
-        self._btn_exp_rec = QPushButton("Export Receivers CSV")
-        el.addWidget(self._btn_exp_src); el.addWidget(self._btn_exp_rec)
-        lay.addWidget(exp)
-
-        # ---- Export group ----
-        eg = QGroupBox("Export Fold Map")
-        el = QVBoxLayout(eg)
-        er = QHBoxLayout()
-        er.addWidget(QLabel("Type:"))
-        self._export_fold_combo = QComboBox()
-        self._export_fold_combo.addItems(["Full Offset", "Near Offset", "Mid Offset", "Far Offset"])
-        er.addWidget(self._export_fold_combo)
-        el.addLayout(er)
-        self._btn_export_fold = QPushButton("Export Fold Map CSV")
-        el.addWidget(self._btn_export_fold)
-        lay.addWidget(eg)
-
-        lay.addStretch()
-        return w
-
     # ----------------------------------------------------------
     # SIGNAL CONNECTIONS
     # ----------------------------------------------------------
 
     def _connect_signals(self):
-        # Toolbar modes
+        # Tool modes
         self._act_pan.triggered.connect(      lambda: self.on_mode_changed('pan'))
+        self._act_zoom_box.triggered.connect( lambda: self.on_mode_changed('zoom_box'))
         self._act_src_line.triggered.connect( lambda: self.on_mode_changed('source_line'))
         self._act_rec_line.triggered.connect( lambda: self.on_mode_changed('receiver_line'))
         self._act_src_pt.triggered.connect(   lambda: self.on_mode_changed('source_point'))
@@ -2159,8 +2182,10 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_del_line.triggered.connect( lambda: self.on_mode_changed('delete_line'))
         self._act_del_rect.triggered.connect( lambda: self.on_mode_changed('delete_rect'))
         self._act_del_poly.triggered.connect( lambda: self.on_mode_changed('delete_poly'))
-        self._act_undo.triggered.connect(     self.on_undo_vertex)
-        self._act_del_last.triggered.connect( self.on_delete_last_line)
+        self._act_undo.triggered.connect(     self.on_undo)
+        self._act_redo.triggered.connect(     self.on_redo)
+        self._act_save_img.triggered.connect( lambda: self._mpl_toolbar.save_figure())
+        self._act_del_selected.triggered.connect(self.on_delete_selected_item)
 
         # Canvas signals
         self.canvas.point_added.connect(           self.on_point_added)
@@ -2171,22 +2196,25 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas.line_delete_requested.connect( self.on_delete_line_at)
         self.canvas.area_selected.connect(         self.on_delete_area)
 
-        # Design tab: infill and delete
+        # Survey Design: infill and delete
         for rb in [self._rad_del_src, self._rad_del_rec, self._rad_del_both]:
             rb.toggled.connect(self._on_delete_target_changed)
         self._btn_infill.clicked.connect(self.on_create_infill)
 
-        # Data tab
+        # File tab
+        self._btn_save_session.clicked.connect(self.on_save_session)
+        self._btn_load_session.clicked.connect(self.on_load_session)
+        self._btn_exit.clicked.connect(self.close)
         self._btn_load_tiff.clicked.connect(       self.on_load_geotiff)
         self._btn_clear_tiff.clicked.connect(      self.on_clear_tiff)
         self._btn_apply_raster_dpi.clicked.connect(self.on_apply_raster_dpi)
         self._btn_load_shp.clicked.connect(   self.on_load_shapefile)
         self._btn_clear_shp.clicked.connect(  self.on_clear_shapefiles)
-        self._btn_set_snap.clicked.connect(   self.on_set_snap_layer)
+        self._snap_combo.activated.connect(   self.on_set_snap_layer)
         self._btn_load_src.clicked.connect(   self.on_load_source_csv)
         self._btn_load_rec.clicked.connect(   self.on_load_receiver_csv)
         # Display tab
-        self._btn_fit.clicked.connect(        self.on_fit_view)
+        self._chk_fold.toggled.connect(       self._set_fold_visible)
         self._chk_src.toggled.connect(        self._on_display_toggle)
         self._chk_rec.toggled.connect(        self._on_display_toggle)
         self._chk_rast.toggled.connect(       self._on_display_toggle)
@@ -2209,24 +2237,22 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_bin_grid.toggled.connect(   self.on_bin_grid_toggled)
         self._chk_bin_grid.toggled.connect(   self.on_bin_grid_toggled)
 
-        # Design tab: draw
+        # Survey Design: add and list
         self._btn_finish.clicked.connect(         self.on_line_finished)
         self._btn_cancel.clicked.connect(          self.on_cancel_line)
         self._btn_del_selected.clicked.connect(    self.on_delete_selected_item)
         self._btn_clear_all.clicked.connect(       self.on_clear_all)
         self._lines_list.itemDoubleClicked.connect(self._on_list_double_clicked)
 
-        # Fold tab
+        # Tools tab
         self._btn_calc.clicked.connect(           self.on_calculate_fold)
         self._rad_manual.toggled.connect(
             lambda checked: self._manual_w.setEnabled(checked))
         self._btn_apply_offset.clicked.connect(   self.on_apply_offset)
         self._fold_type_combo.currentIndexChanged.connect(self.on_fold_type_changed)
-        self._btn_show_fold.clicked.connect(      lambda: self._set_fold_visible(True))
-        self._btn_hide_fold.clicked.connect(      lambda: self._set_fold_visible(False))
         self._vmax_spin.valueChanged.connect(     self._on_vmax_changed)
 
-        # Report tab
+        # Statistics and export
         self._btn_refresh.clicked.connect(    self._update_statistics)
         self._btn_exp_src.clicked.connect(    self.on_export_sources)
         self._btn_exp_rec.clicked.connect(    self.on_export_receivers)
@@ -2237,14 +2263,15 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_stack_folds.clicked.connect(  self.on_stack_folds)
         for rb in [self._rad_src_survey, self._rad_src_A,
                    self._rad_src_B, self._rad_src_stacked]:
-            rb.toggled.connect(self.on_fold_source_changed)
+            rb.toggled.connect(lambda on: on and self.on_fold_source_changed())
 
     # ----------------------------------------------------------
     # MODE MANAGEMENT
     # ----------------------------------------------------------
 
     _MODE_NAMES = {
-        'pan':            'Pan / Select',
+        'pan':            'Pan  (drag the map, mouse wheel to zoom)',
+        'zoom_box':       'Zoom Box  (drag a box to zoom in)',
         'source_line':    'Add Source Line  (right-click to finish)',
         'receiver_line':  'Add Receiver Line  (right-click to finish)',
         'source_point':   'Add Source Point  (each click places one point)',
@@ -2254,6 +2281,15 @@ class SeismicSurveyDesigner(QMainWindow):
         'delete_rect':    'Delete by Rectangle  (drag a box around points)',
         'delete_poly':    'Delete by Polygon  (click vertices, right-click to close)',
     }
+
+    def _set_nav_tool(self, mode: str):
+        """Switch matplotlib's own pan / zoom-box tool on or off to match *mode*."""
+        nav = self._mpl_toolbar
+        toggles = {'PAN': nav.pan, 'ZOOM': nav.zoom}
+        current = nav.mode.name
+        wanted = {'pan': 'PAN', 'zoom_box': 'ZOOM'}.get(mode, 'NONE')
+        if wanted != current:
+            toggles[current if wanted == 'NONE' else wanted]()
 
     def on_mode_changed(self, mode: str):
         # Offer to finish in-progress line before switching
@@ -2285,9 +2321,11 @@ class SeismicSurveyDesigner(QMainWindow):
         self._status_lbl.setText(f"Mode: {self._MODE_NAMES.get(mode, mode)}")
         self._vtx_lbl.setText("Vertices: 0")
         # Bring up the settings of the chosen tool (e.g. what a delete will affect)
-        if mode != 'pan':
-            self._design_box.setCurrentIndex(2 if mode.startswith('delete') else 0)
-            self._sidebar.setCurrentIndex(1)
+        if mode not in NAV_MODES:
+            self._open_section(TAB_DESIGN,
+                               SEC_DELETE if mode.startswith('delete') else SEC_ADD)
+        self._set_nav_tool(mode)
+        self._update_history_buttons()
         # Provide canvas with data reference for delete-mode hover highlighting
         self.canvas._hover_data = (self.data if mode in ('delete_point', 'delete_line')
                                    else None)
@@ -2299,6 +2337,7 @@ class SeismicSurveyDesigner(QMainWindow):
     def on_point_added(self, x: float, y: float):
         n = len(self.canvas.temp_vertices)
         self._vtx_lbl.setText(f"Vertices: {n}")
+        self._update_history_buttons()
         self._status_lbl.setText(
             f"Vertex {n} added at ({x:.1f}, {y:.1f})  |  Right-click or double-click to finish")
 
@@ -2308,7 +2347,7 @@ class SeismicSurveyDesigner(QMainWindow):
             if len(vertices) == 1:
                 QMessageBox.information(self, "Info",
                                         "Need at least 2 vertices to create a line.\n"
-                                        "For a single point, use +SrcPt / +RecPt mode.")
+                                        "For a single point, use Single source / Single receiver.")
             return
 
         mode = self.canvas.mode
@@ -2355,7 +2394,7 @@ class SeismicSurveyDesigner(QMainWindow):
             pts = interpolate_points_along_line(verts, interval, start_sp)
             if snap_on and self.data.snap_tree is None:
                 self._status_lbl.setText(
-                    "Warning: Snap enabled but no snap layer is set (Files tab)")
+                    "Warning: Snap enabled but no snap layer is chosen (Survey Design > Snap to road)")
 
         if len(pts) == 0:
             QMessageBox.warning(self, "Warning", "Could not generate points from line.")
@@ -2382,12 +2421,9 @@ class SeismicSurveyDesigner(QMainWindow):
 
         self.canvas.temp_vertices.clear()
         self.canvas._clear_temp_drawing()
-        self.canvas.redraw_all(self.data)
-        self._update_lines_list()
-        self._update_statistics()
 
         snap_str = "snapped" if snapped else "no snap"
-        self._status_lbl.setText(
+        self._after_edit(
             f"{label} added — {len(pts)} pts @ {interval:.1f} m  ({snap_str})")
         self._vtx_lbl.setText("Vertices: 0")
 
@@ -2396,6 +2432,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas._clear_temp_drawing()
         self.canvas.draw_idle()
         self._vtx_lbl.setText("Vertices: 0")
+        self._update_history_buttons()
         self._status_lbl.setText("Line cancelled")
 
     def on_arb_point_placed(self, x: float, y: float):
@@ -2410,7 +2447,7 @@ class SeismicSurveyDesigner(QMainWindow):
                                           self.data.snap_coords, max_dist)
             else:
                 self._status_lbl.setText(
-                    "Warning: Snap enabled but no snap layer is set (Files tab)")
+                    "Warning: Snap enabled but no snap layer is chosen (Survey Design > Snap to road)")
 
         if is_src:
             sp = self.data.next_src_sp()
@@ -2425,10 +2462,7 @@ class SeismicSurveyDesigner(QMainWindow):
                 [self.data.receiver_arb_pts, row], ignore_index=True)
             label = f"RecPt SP={sp}"
 
-        self.canvas.redraw_all(self.data)
-        self._update_lines_list()
-        self._update_statistics()
-        self._status_lbl.setText(f"{label} placed at ({x:.1f}, {y:.1f})")
+        self._after_edit(f"{label} placed at ({x:.1f}, {y:.1f})")
 
     def on_delete_point_at(self, mx: float, my: float):
         """Remove the nearest survey point within click tolerance.
@@ -2452,16 +2486,12 @@ class SeismicSurveyDesigner(QMainWindow):
             self.data.loaded_sources = (
                 self.data.loaded_sources.drop(index=idx).reset_index(drop=True))
             n = len(self.data.loaded_sources)
-            self._src_csv_lbl.setText(
-                re.sub(r'\(\d+ pts\)', f'({n} pts)', self._src_csv_lbl.text()))
             msg = f"Loaded source SP={sp} removed  ({n} remaining)"
 
         elif col == 'loaded_rec':
             self.data.loaded_receivers = (
                 self.data.loaded_receivers.drop(index=idx).reset_index(drop=True))
             n = len(self.data.loaded_receivers)
-            self._rec_csv_lbl.setText(
-                re.sub(r'\(\d+ pts\)', f'({n} pts)', self._rec_csv_lbl.text()))
             msg = f"Loaded receiver SP={sp} removed  ({n} remaining)"
 
         elif col == 'arb_src':
@@ -2489,11 +2519,7 @@ class SeismicSurveyDesigner(QMainWindow):
         else:
             return
 
-        self.canvas._clear_hover_marker()
-        self.canvas.redraw_all(self.data)
-        self._update_lines_list()
-        self._update_statistics()
-        self._status_lbl.setText(msg)
+        self._after_edit(msg)
 
     def _on_delete_target_changed(self):
         self.canvas._del_src = not self._rad_del_rec.isChecked()
@@ -2510,6 +2536,11 @@ class SeismicSurveyDesigner(QMainWindow):
                 lbl.setText(re.sub(r'\(\d+ pts\)', f'({len(df)} pts)', lbl.text()))
 
     def _after_edit(self, msg: str):
+        """Finish any change to the survey: record it for undo and refresh."""
+        self._refresh_after_change(msg)
+        self._record_edit(msg)
+
+    def _refresh_after_change(self, msg: str):
         self.canvas._clear_hover_marker()
         self._refresh_csv_count_labels()
         self.canvas.redraw_all(self.data)
@@ -2547,6 +2578,7 @@ class SeismicSurveyDesigner(QMainWindow):
 
     def on_delete_area(self, verts: list):
         """Remove every targeted point inside a rectangle / polygon."""
+        self._update_history_buttons()     # the polygon corners are gone
         path = MplPath(np.asarray(verts, dtype=np.float64))
 
         def _inside(df):
@@ -2679,28 +2711,80 @@ class SeismicSurveyDesigner(QMainWindow):
             f"Infill: {len(made)} source line(s), {n_pts} sources  "
             f"(factor {factor}, {'on receivers' if mode == 'same' else 'in between'})")
 
-    def on_undo_vertex(self):
+    # ----------------------------------------------------------
+    # UNDO / REDO
+    # ----------------------------------------------------------
+
+    _SURVEY_TABLES = ('loaded_sources', 'loaded_receivers', 'source_arb_pts', 'receiver_arb_pts')
+    _SURVEY_LINES = ('source_lines', 'receiver_lines')
+
+    def _snapshot(self) -> dict:
+        """The survey as it is now. Edits always replace DataFrames rather than
+        change them in place, so sharing them with the snapshot is safe and cheap;
+        line objects do change, so they are copied."""
+        snap = {k: getattr(self.data, k) for k in self._SURVEY_TABLES}
+        snap.update({k: [copy.copy(l) for l in getattr(self.data, k)]
+                     for k in self._SURVEY_LINES})
+        snap['csv_labels'] = [(lbl.text(), lbl.styleSheet())
+                              for lbl in (self._src_csv_lbl, self._rec_csv_lbl)]
+        return snap
+
+    def _restore_snapshot(self, snap: dict):
+        for k in self._SURVEY_TABLES:
+            setattr(self.data, k, snap[k])
+        for k in self._SURVEY_LINES:
+            setattr(self.data, k, [copy.copy(l) for l in snap[k]])
+        for lbl, (text, style) in zip((self._src_csv_lbl, self._rec_csv_lbl), snap['csv_labels']):
+            lbl.setText(text)
+            lbl.setStyleSheet(style)
+
+    def _reset_history(self):
+        """Forget all edits (at start-up and after loading a session)."""
+        self._undo_stack: list = []     # [(description, survey before the edit), ...]
+        self._redo_stack: list = []     # [(description, survey after the edit), ...]
+        self._current_snap = self._snapshot()
+        self._update_history_buttons()
+
+    def _record_edit(self, description: str):
+        self._undo_stack.append((description, self._current_snap))
+        del self._undo_stack[:-UNDO_LIMIT]
+        self._redo_stack.clear()
+        self._current_snap = self._snapshot()
+        self._update_history_buttons()
+
+    def _update_history_buttons(self):
+        drawing = bool(self.canvas.temp_vertices)
+        self._act_undo.setEnabled(drawing or bool(self._undo_stack))
+        self._act_redo.setEnabled(bool(self._redo_stack))
+        what = ("last clicked vertex" if drawing else
+                self._undo_stack[-1][0] if self._undo_stack else "nothing to undo")
+        self._act_undo.setToolTip(f"Undo: {what}  [Ctrl+Z]")
+        what = self._redo_stack[-1][0] if self._redo_stack else "nothing to redo"
+        self._act_redo.setToolTip(f"Redo: {what}  [Ctrl+Y]")
+
+    def on_undo(self):
+        """While drawing, take back the last vertex; otherwise the last edit."""
         if self.canvas.temp_vertices:
             self.canvas.temp_vertices.pop()
             self.canvas._update_temp_drawing()
-            n = len(self.canvas.temp_vertices)
-            self._vtx_lbl.setText(f"Vertices: {n}")
-
-    def on_delete_last_line(self):
-        # If something is selected in the list, delete that item instead
-        if self._lines_list.currentRow() >= 0:
-            self.on_delete_selected_item()
-            return
-        if self.data.receiver_lines:
-            removed = self.data.receiver_lines.pop()
-        elif self.data.source_lines:
-            removed = self.data.source_lines.pop()
+            self.canvas.draw_idle()
+            self._vtx_lbl.setText(f"Vertices: {len(self.canvas.temp_vertices)}")
+            self._update_history_buttons()
         else:
+            self._step_history(self._undo_stack, self._redo_stack, "Undone")
+
+    def on_redo(self):
+        self._step_history(self._redo_stack, self._undo_stack, "Redone")
+
+    def _step_history(self, source: list, target: list, verb: str):
+        if not source:
             return
-        self.canvas.redraw_all(self.data)
-        self._update_lines_list()
-        self._update_statistics()
-        self._status_lbl.setText(f"Deleted: {removed.label}")
+        description, snap = source.pop()
+        target.append((description, self._current_snap))
+        self._current_snap = snap
+        self._restore_snapshot(snap)
+        self._refresh_after_change(f"{verb}: {description}")
+        self._update_history_buttons()
 
     def on_clear_all(self):
         reply = QMessageBox.question(self, "Clear All",
@@ -2712,9 +2796,7 @@ class SeismicSurveyDesigner(QMainWindow):
             _c = ['pt_id', 'sp', 'x', 'y', 'z']
             self.data.source_arb_pts = pd.DataFrame(columns=_c)
             self.data.receiver_arb_pts = pd.DataFrame(columns=_c)
-            self.canvas.redraw_all(self.data)
-            self._update_lines_list()
-            self._update_statistics()
+            self._after_edit("Cleared all drawn lines and points")
 
     def _on_mouse_moved(self, x: float, y: float):
         self._coord_lbl.setText(f"X: {x:.1f}  Y: {y:.1f}")
@@ -2818,6 +2900,7 @@ class SeismicSurveyDesigner(QMainWindow):
             self.data.snap_tree = None
             self.data.snap_coords = None
             self._status_lbl.setText("Snap layer cleared")
+            self.canvas.redraw_all(self.data)
             return
         layer_idx = idx - 1  # offset for "(none)" at index 0
         if 0 <= layer_idx < len(self.data.vector_layers):
@@ -2876,10 +2959,8 @@ class SeismicSurveyDesigner(QMainWindow):
             self.data.loaded_sources = df
             self._src_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
             self._src_csv_lbl.setStyleSheet("color:green;font-size:9pt;")
-            self.canvas.redraw_all(self.data)
             self.canvas.fit_to_data(self.data)
-            self._update_statistics()
-            self._status_lbl.setText(
+            self._after_edit(
                 f"Source CSV loaded: {len(df)} points from {os.path.basename(path)}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load source CSV:\n{e}")
@@ -2894,18 +2975,11 @@ class SeismicSurveyDesigner(QMainWindow):
             self.data.loaded_receivers = df
             self._rec_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
             self._rec_csv_lbl.setStyleSheet("color:green;font-size:9pt;")
-            self.canvas.redraw_all(self.data)
             self.canvas.fit_to_data(self.data)
-            self._update_statistics()
-            self._update_lines_list()
-            self._status_lbl.setText(
+            self._after_edit(
                 f"Receiver CSV loaded: {len(df)} points from {os.path.basename(path)}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load receiver CSV:\n{e}")
-
-    def on_fit_view(self):
-        self.canvas.fit_to_data(self.data)
-        self.canvas.redraw_all(self.data)
 
     def on_zoom_out_full(self):
         self.canvas.fit_to_data(self.data)
@@ -3029,7 +3103,7 @@ class SeismicSurveyDesigner(QMainWindow):
             self._recalc_offset_folds(src_xy, rec_xy)
             self._update_statistics()
 
-            self.canvas._show_fold = True
+            self._mark_fold_visible(True)
             self.canvas._fold_type = 'full'
             self.canvas._fold_vmax = self._vmax_spin.value()
             self.canvas.redraw_all(self.data)
@@ -3101,12 +3175,21 @@ class SeismicSurveyDesigner(QMainWindow):
         types = ['full', 'near', 'mid', 'far']
         if index < len(types):
             self.canvas._fold_type = types[index]
-            if self.canvas._show_fold:
-                self.canvas.redraw_all(self.data)
+            if self.data.fold_full is not None:
+                self._set_fold_visible(True)
+
+    def _mark_fold_visible(self, show: bool):
+        """Set the fold flag and its Display checkbox, without redrawing."""
+        self.canvas._show_fold = show
+        self._chk_fold.blockSignals(True)
+        self._chk_fold.setChecked(show)
+        self._chk_fold.blockSignals(False)
 
     def _set_fold_visible(self, show: bool):
-        self.canvas._show_fold = show
+        self._mark_fold_visible(show)
         self.canvas.redraw_all(self.data)
+        if show and self.canvas._resolve_fold_map(self.data) is None:
+            self._status_lbl.setText("No fold map yet — calculate one in Tools > Fold map")
 
     def _on_vmax_changed(self, val: int):
         self.canvas._fold_vmax = val
@@ -3196,7 +3279,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self.data.fold_stacked = stacked
         self._rad_src_stacked.setChecked(True)
         self.canvas._fold_source = 'stacked'
-        self.canvas._show_fold = True
+        self._mark_fold_visible(True)
         self.canvas.redraw_all(self.data)
         max_fold = int(stacked['fold'].max())
         self._status_lbl.setText(
@@ -3220,8 +3303,8 @@ class SeismicSurveyDesigner(QMainWindow):
             'loaded_B': self.data.fold_map_B,
             'stacked':  self.data.fold_stacked,
         }
-        if check[src] is None:
-            label = {'survey': 'Survey Fold', 'loaded_A': 'Map A',
+        if check[src] is None and src != 'survey':
+            label = {'loaded_A': 'Map A',
                      'loaded_B': 'Map B', 'stacked': 'Stacked A+B'}[src]
             QMessageBox.warning(self, "Warning",
                                 f"{label} is not yet available.")
@@ -3229,7 +3312,9 @@ class SeismicSurveyDesigner(QMainWindow):
             return
 
         self.canvas._fold_source = src
-        if self.canvas._show_fold:
+        if check[src] is not None:
+            self._set_fold_visible(True)
+        elif self.canvas._show_fold:
             self.canvas.redraw_all(self.data)
 
     # ----------------------------------------------------------
@@ -3270,47 +3355,46 @@ class SeismicSurveyDesigner(QMainWindow):
         """Delete whichever line or point is currently selected in the list."""
         item = self._lines_list.currentItem()
         if item is None:
-            self._status_lbl.setText("Select an item in the list first, then click Delete Selected")
+            self._status_lbl.setText("Select an item in the lines list first (Survey Design)")
             return
         meta = item.data(Qt.UserRole)
         if meta is None:
             return
 
         kind = meta['type']
+        msg = None
 
         if kind == 'src_line':
             idx = meta['idx']
             if 0 <= idx < len(self.data.source_lines):
                 removed = self.data.source_lines.pop(idx)
-                self._status_lbl.setText(f"Deleted: {removed.label}")
+                msg = f"Deleted: {removed.label}"
         elif kind == 'rec_line':
             idx = meta['idx']
             if 0 <= idx < len(self.data.receiver_lines):
                 removed = self.data.receiver_lines.pop(idx)
-                self._status_lbl.setText(f"Deleted: {removed.label}")
+                msg = f"Deleted: {removed.label}"
         elif kind == 'src_pt':
             sp = meta['sp']
             self.data.source_arb_pts = (
                 self.data.source_arb_pts[self.data.source_arb_pts['sp'] != sp]
                 .reset_index(drop=True))
-            self._status_lbl.setText(f"Deleted source point SP={sp}")
+            msg = f"Deleted source point SP={sp}"
         elif kind == 'rec_pt':
             sp = meta['sp']
             self.data.receiver_arb_pts = (
                 self.data.receiver_arb_pts[self.data.receiver_arb_pts['sp'] != sp]
                 .reset_index(drop=True))
-            self._status_lbl.setText(f"Deleted receiver point SP={sp}")
+            msg = f"Deleted receiver point SP={sp}"
 
-        self.canvas.redraw_all(self.data)
-        self._update_lines_list()
-        self._update_statistics()
+        if msg:
+            self._after_edit(msg)
 
     def _on_list_double_clicked(self, item: QListWidgetItem):
         """Double-click a list item to delete it immediately."""
         meta = item.data(Qt.UserRole)
         if meta is None:
             return
-        kind = meta['type']
         name = item.text()
         reply = QMessageBox.question(
             self, "Delete Item", f"Delete  {name} ?",
@@ -3440,6 +3524,7 @@ class SeismicSurveyDesigner(QMainWindow):
             with open(path, 'rb') as f:
                 state = pickle.load(f)
             self._apply_state(state)
+            self._reset_history()
             self.canvas.redraw_all(self.data)
             self._update_lines_list()
             self._update_statistics()
@@ -3728,7 +3813,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas._show_raster    = state.get('show_raster', True)
         self.canvas._show_vectors   = state.get('show_vectors', True)
         self.canvas._show_bin_grid  = state.get('show_bin_grid', False)
-        self.canvas._show_fold      = state.get('show_fold', False)
+        self._mark_fold_visible(state.get('show_fold', False))
         self.canvas._fold_type      = state.get('fold_type', 'full')
         self._fold_type_combo.blockSignals(True)
         self._fold_type_combo.setCurrentIndex(
