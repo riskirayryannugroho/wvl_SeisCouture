@@ -157,10 +157,14 @@ class SurveyData:
         self.fold_x_edges = None
         self.fold_y_edges = None
         self.fold_bin_size: float = DEFAULT_BIN_SIZE
+        # Bins may be turned to follow a survey grid. The edges of a fold map are in
+        # its own straight frame; rotate_clockwise(xy, turn, (0, 0)) leads to the map.
+        self.fold_turn: float = 0.0     # degrees clockwise, see bin_turn()
         self.offset_thresholds: Optional[tuple] = None  # (near_max_m, far_min_m, far_max_m)
 
         # Loaded / stacked fold maps (Tools tab)
-        # Each is {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray}
+        # Each is {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray,
+        #          'turn': float}   (no 'turn' = 0, as in older sessions)
         self.fold_map_A: Optional[dict] = None
         self.fold_map_B: Optional[dict] = None
         self.fold_stacked: Optional[dict] = None
@@ -425,22 +429,32 @@ def snap_single_point(x: float, y: float, snap_tree,
 # FOLD ENGINE
 # ============================================================
 
+def bin_turn(direction: float) -> float:
+    """Clockwise turn of square bins that lines them up with a compass direction.
+    Square bins look the same every 90 degrees, so -45 <= turn < 45 is enough."""
+    turn = round((direction - 90.0 + 45.0) % 90.0 - 45.0, 4)
+    return turn if abs(turn) > 1e-3 else 0.0
+
+
 def calculate_fold_map(src_xy: np.ndarray, rec_xy: np.ndarray,
                         bin_size: float = 25.0,
                         x_edges: np.ndarray = None,
-                        y_edges: np.ndarray = None):
+                        y_edges: np.ndarray = None,
+                        nudge: float = 0.0):
     """
     Compute full-offset CMP fold map using chunked vectorized broadcasting.
     CMP = midpoint between each source-receiver pair.
+    *nudge* shifts the automatic bin edges a hair down. Turned coordinates carry
+    round-off, which would scatter midpoints lying exactly on an edge.
     """
     n_src, n_rec = len(src_xy), len(rec_xy)
     if n_src == 0 or n_rec == 0:
         return None, x_edges, y_edges
 
     if x_edges is None:
-        x_min = min(src_xy[:, 0].min(), rec_xy[:, 0].min()) - bin_size
+        x_min = min(src_xy[:, 0].min(), rec_xy[:, 0].min()) - bin_size - nudge
         x_max = max(src_xy[:, 0].max(), rec_xy[:, 0].max()) + bin_size
-        y_min = min(src_xy[:, 1].min(), rec_xy[:, 1].min()) - bin_size
+        y_min = min(src_xy[:, 1].min(), rec_xy[:, 1].min()) - bin_size - nudge
         y_max = max(src_xy[:, 1].max(), rec_xy[:, 1].max()) + bin_size
         x_edges = np.arange(x_min, x_max + bin_size, bin_size)
         y_edges = np.arange(y_min, y_max + bin_size, bin_size)
@@ -522,10 +536,12 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
 # ============================================================
 
 def export_fold_to_csv(fold: np.ndarray, x_edges: np.ndarray,
-                       y_edges: np.ndarray, filepath: str) -> None:
+                       y_edges: np.ndarray, filepath: str, turn: float = 0.0) -> None:
     """Export a 2-D fold array as a CSV with columns x_center, y_center, fold.
 
     Only non-zero bins are written (zeros are masked for display anyway).
+    Centres are real map coordinates. Turned bins add the columns bin_direction
+    (degrees from north) and bin_size, which are needed to load the map again.
     """
     x_centers = (x_edges[:-1] + x_edges[1:]) / 2.0
     y_centers = (y_edges[:-1] + y_edges[1:]) / 2.0
@@ -536,10 +552,32 @@ def export_fold_to_csv(fold: np.ndarray, x_edges: np.ndarray,
             if v > 0:
                 rows.append((x_centers[ix], y_centers[iy], float(v)))
     df = pd.DataFrame(rows, columns=['x_center', 'y_center', 'fold'])
+    if turn and len(df):
+        df[['x_center', 'y_center']] = rotate_clockwise(
+            df[['x_center', 'y_center']].to_numpy(), turn, (0.0, 0.0))
+        df['bin_direction'] = round(90.0 + turn, 4)
+        df['bin_size'] = round(float(x_edges[1] - x_edges[0]), 4)
     df['x_center'] = df['x_center'].round(3)
     df['y_center'] = df['y_center'].round(3)
     df['fold'] = df['fold'].astype(int)
     df.to_csv(filepath, index=False)
+
+
+def _load_turned_fold(df: pd.DataFrame) -> dict:
+    """Rebuild a fold map whose bins are turned (see export_fold_to_csv)."""
+    if 'bin_size' not in df.columns:
+        raise ValueError("CSV with a bin_direction column must also have a bin_size column.")
+    turn, size = bin_turn(float(df['bin_direction'].iloc[0])), float(df['bin_size'].iloc[0])
+    xy = rotate_clockwise(df[['x_center', 'y_center']].to_numpy(), -turn, (0.0, 0.0))
+    low = xy.min(axis=0)
+    cell = np.round((xy - low) / size).astype(int)
+    low = low + (xy - low - cell * size).mean(axis=0)      # average out rounding in the file
+    nx, ny = cell.max(axis=0) + 1
+    fold = np.zeros((ny, nx), dtype=np.float32)
+    fold[cell[:, 1], cell[:, 0]] = df['fold']
+    return {'fold': fold, 'turn': turn,
+            'x_edges': low[0] + (np.arange(nx + 1) - 0.5) * size,
+            'y_edges': low[1] + (np.arange(ny + 1) - 0.5) * size}
 
 
 def load_fold_from_csv(filepath: str) -> dict:
@@ -553,6 +591,9 @@ def load_fold_from_csv(filepath: str) -> dict:
     required = {'x_center', 'y_center', 'fold'}
     if not required.issubset(df.columns):
         raise ValueError(f"CSV must contain columns: {required}. Found: {list(df.columns)}")
+
+    if 'bin_direction' in df.columns and len(df) and bin_turn(df['bin_direction'].iloc[0]):
+        return _load_turned_fold(df)
 
     xs = np.sort(df['x_center'].unique())
     ys = np.sort(df['y_center'].unique())
@@ -590,8 +631,16 @@ def stack_fold_maps(map_a: dict, map_b: dict) -> dict:
 
     Both maps must share the same bin size (within 0.1 m).
     Different spatial extents are handled by expanding to the union bounding box.
-    Returns {'fold': np.ndarray, 'x_edges': np.ndarray, 'y_edges': np.ndarray}.
+    Bins must have the same direction. Map B moves to the nearest bin of map A,
+    by at most half a bin each way; 'shift' reports that distance.
+    Returns a fold map dict plus 'shift' (metres).
     """
+    turn_a, turn_b = map_a.get('turn', 0.0), map_b.get('turn', 0.0)
+    if abs(turn_a - turn_b) > 1e-3:
+        raise ValueError(
+            f"Bin directions differ: Map A = {90 + turn_a:g}°, Map B = {90 + turn_b:g}° from north. "
+            "Calculate both maps with the same bin direction (Tools > Fold map) to stack them.")
+
     xa, ya, fa = map_a['x_edges'], map_a['y_edges'], map_a['fold']
     xb, yb, fb = map_b['x_edges'], map_b['y_edges'], map_b['fold']
 
@@ -623,7 +672,10 @@ def stack_fold_maps(map_a: dict, map_b: dict) -> dict:
     _place(fa, xa, ya)
     _place(fb, xb, yb)
 
-    return {'fold': stacked, 'x_edges': x_edges, 'y_edges': y_edges}
+    off = [(b - a) / bin_size for a, b in ((xa[0], xb[0]), (ya[0], yb[0]))]
+    shift = float(np.hypot(*[(o - round(o)) * bin_size for o in off]))
+    return {'fold': stacked, 'x_edges': x_edges, 'y_edges': y_edges,
+            'turn': turn_a, 'shift': shift}
 
 
 # ============================================================
@@ -924,6 +976,7 @@ class MapCanvas(FigureCanvasQTAgg):
 
         # Bin grid
         self._show_bin_grid: bool = False
+        self.bin_turn: float = 0.0    # for the bin grid while no fold map exists
 
         # Raster zoom-refresh state
         self._raster_im = None      # current AxesImage artist for the raster
@@ -1241,7 +1294,7 @@ class MapCanvas(FigureCanvasQTAgg):
 
         # --- 3. Fold map ---
         if fold_map is not None:
-            self._render_fold(fold_map['fold'], fold_map['x_edges'], fold_map['y_edges'])
+            self._render_fold(fold_map)
 
         src_kw, rec_kw = self._marker_kw('src'), self._marker_kw('rec')
 
@@ -1496,7 +1549,8 @@ class MapCanvas(FigureCanvasQTAgg):
                    }.get(self._fold_type, data.fold_full)
             if arr is None:
                 return None
-            return {'fold': arr, 'x_edges': data.fold_x_edges, 'y_edges': data.fold_y_edges}
+            return {'fold': arr, 'x_edges': data.fold_x_edges, 'y_edges': data.fold_y_edges,
+                    'turn': data.fold_turn}
         elif self._fold_source == 'loaded_A':
             return data.fold_map_A
         elif self._fold_source == 'loaded_B':
@@ -1505,12 +1559,17 @@ class MapCanvas(FigureCanvasQTAgg):
             return data.fold_stacked
         return None
 
-    def _render_fold(self, fold_array, x_edges, y_edges):
+    def _render_fold(self, fold_map: dict):
         """Render fold map as pcolormesh with masked zeros."""
+        fold_array, x_edges, y_edges = (fold_map[k] for k in ('fold', 'x_edges', 'y_edges'))
+        turn = fold_map.get('turn', 0.0)
         if fold_array is None or x_edges is None:
             return
         try:
             X, Y = np.meshgrid(x_edges, y_edges)
+            if turn:
+                corners = rotate_clockwise(np.column_stack([X.ravel(), Y.ravel()]), turn, (0, 0))
+                X, Y = corners[:, 0].reshape(X.shape), corners[:, 1].reshape(Y.shape)
             fold_masked = np.ma.masked_where(fold_array == 0, fold_array)
             mesh = self.ax.pcolormesh(X, Y, fold_masked, cmap=self._fold_cmap(),
                                        vmin=0, vmax=self._fold_vmax,
@@ -1590,10 +1649,13 @@ class MapCanvas(FigureCanvasQTAgg):
         if fold_map is not None:
             x_edges = fold_map['x_edges']
             y_edges = fold_map['y_edges']
+            turn = fold_map.get('turn', 0.0)
         elif data.fold_x_edges is not None and data.fold_y_edges is not None:
             x_edges = data.fold_x_edges
             y_edges = data.fold_y_edges
+            turn = data.fold_turn
         else:
+            turn = self.bin_turn
             xs, ys = [], []
             for df in [data.loaded_sources, data.loaded_receivers]:
                 if df is not None and len(df) > 0:
@@ -1609,6 +1671,10 @@ class MapCanvas(FigureCanvasQTAgg):
                 ys += [t.f, t.f + t.e * data.raster_dataset.height]
             if not xs:
                 return
+            if turn:      # extent of the same area in the turned frame
+                box = rotate_clockwise([(x, y) for x in (min(xs), max(xs))
+                                        for y in (min(ys), max(ys))], -turn, (0, 0))
+                xs, ys = list(box[:, 0]), list(box[:, 1])
             x_edges = np.arange(min(xs) - bin_size, max(xs) + 2 * bin_size, bin_size)
             y_edges = np.arange(min(ys) - bin_size, max(ys) + 2 * bin_size, bin_size)
 
@@ -1619,6 +1685,8 @@ class MapCanvas(FigureCanvasQTAgg):
             segs.append([(float(x), y_min), (float(x), y_max)])
         for y in y_edges:
             segs.append([(x_min, float(y)), (x_max, float(y))])
+        if turn:
+            segs = rotate_clockwise(np.reshape(segs, (-1, 2)), turn, (0, 0)).reshape(-1, 2, 2)
 
         if fold_map is not None:
             look = dict(colors='black', alpha=0.25, zorder=4.5)   # fold map is zorder 4
@@ -1646,7 +1714,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._reset_history()
-        self._update_statistics()
+        self._update_fold_state()
         self._update_preview()
         self.setWindowTitle("Seismic Survey Designer")
         self.resize(1500, 950)
@@ -1687,6 +1755,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._mpl_toolbar.hide()
         map_layout.addWidget(self._build_map_strip())
         map_layout.addWidget(self.canvas, 1)
+        # Floats on the map, so showing it does not resize the map
+        self._btn_stale = QPushButton("⚠ Fold map is out of date: click to recalculate", self.canvas)
+        self._btn_stale.setStyleSheet("background:#ffe3b0; color:#7a3d00; padding:5px 10px;"
+                                      " border:1px solid #d08a2e; border-radius:3px;")
+        self._btn_stale.move(8, 8)
+        self._btn_stale.hide()
         splitter.addWidget(map_container)
 
         splitter.setCollapsible(0, False)
@@ -2304,6 +2378,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._bin_spin = QDoubleSpinBox()
         self._bin_spin.setRange(1.0, 500.0)
         self._bin_spin.setValue(DEFAULT_BIN_SIZE)
+        self._bin_spin.setKeyboardTracking(False)
         self._bin_spin.setSingleStep(5.0); self._bin_spin.setDecimals(1)
         br.addWidget(self._bin_spin)
         fl.addLayout(br)
@@ -2316,8 +2391,24 @@ class SeismicSurveyDesigner(QMainWindow):
         self._fold_type_combo.setToolTip("Applies to the calculated survey fold")
         ofr.addWidget(self._fold_type_combo, 1)
         fl.addLayout(ofr)
-        hint = QLabel("Recalculate after changing the survey. "
-                      "Show/hide and colours are in the Display tab.")
+        self._chk_fold_auto = QCheckBox("Bins follow the 3D grid direction")
+        self._chk_fold_auto.setChecked(True)
+        self._chk_fold_auto.setToolTip("Untick to type the direction, e.g. for a rotated survey "
+                                       "imported from CSV")
+        fl.addWidget(self._chk_fold_auto)
+        dr = QHBoxLayout()
+        dr.addWidget(QLabel("Bin direction (° from north):"))
+        self._fold_dir = QDoubleSpinBox()
+        self._fold_dir.setRange(0.0, 360.0); self._fold_dir.setDecimals(1)
+        self._fold_dir.setValue(90.0)
+        self._fold_dir.setKeyboardTracking(False)
+        self._fold_dir.setEnabled(False)
+        dr.addWidget(self._fold_dir)
+        fl.addLayout(dr)
+        self._fold_dir_info = QLabel()
+        self._fold_dir_info.setWordWrap(True)
+        fl.addWidget(self._fold_dir_info)
+        hint = QLabel("Show/hide and colours are in the Display tab.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:gray;font-size:9pt;")
         fl.addWidget(hint)
@@ -2631,6 +2722,10 @@ class SeismicSurveyDesigner(QMainWindow):
         self._lines_list.itemDoubleClicked.connect(self._on_list_double_clicked)
 
         # Tools tab
+        self._btn_stale.clicked.connect(self.on_calculate_fold)
+        self._chk_fold_auto.toggled.connect(self._on_fold_direction_changed)
+        self._fold_dir.valueChanged.connect(self._on_fold_direction_changed)
+        self._bin_spin.valueChanged.connect(lambda *_: self._update_fold_state())
         self._btn_calc.clicked.connect(           self.on_calculate_fold)
         self._rad_manual.toggled.connect(
             lambda checked: self._manual_w.setEnabled(checked))
@@ -2929,6 +3024,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._record_edit(msg)
 
     def _refresh_after_change(self, msg: str):
+        self.canvas.bin_turn = bin_turn(self._fold_direction()[0])
         self.canvas._clear_hover_marker()
         self._refresh_csv_count_labels()
         self.canvas.redraw_all(self.data)
@@ -3085,14 +3181,11 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_rotate_grid.setEnabled(bool(ids))
 
         p = self._grid_settings()
-        turned = ("<br><span style='color:#b35900'>Fold map bins always run north-south, so "
-                  "they will not line up with this direction</span>" if p['azimuth'] % 90 else "")
         self._btn_create_grid.setEnabled(False)
         if self._grid_made is not None and self._grid_made[0] == p and self._grid_made[1] in ids:
             self.canvas.set_preview()
             self._grid_info.setText(f"<b>Grid {self._grid_made[1]} is created.</b> You can move or "
-                                    "rotate it below. Change a setting to plan another grid."
-                                    + turned)
+                                    "rotate it below. Change a setting to plan another grid.")
             return
         if grid_station_estimate(p) > MAX_GRID_STATIONS:
             self.canvas.set_preview()
@@ -3119,7 +3212,7 @@ class SeismicSurveyDesigner(QMainWindow):
         if not grid_midpoints_centred(p):
             text += ("<br><span style='color:#b35900'>With these spacings, midpoints are not "
                      "all centred in their bins</span>")
-        self._grid_info.setText(text + turned)
+        self._grid_info.setText(text)
 
     def on_create_grid(self):
         p = self._grid_settings()
@@ -3419,6 +3512,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._undo_stack: list = []     # [(description, survey before the edit), ...]
         self._redo_stack: list = []     # [(description, survey after the edit), ...]
         self._current_snap = self._snapshot()
+        self._fold_snap = self._current_snap     # survey the fold map belongs to
         self._update_history_buttons()
 
     def _record_edit(self, description: str):
@@ -3427,6 +3521,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._redo_stack.clear()
         self._current_snap = self._snapshot()
         self._update_history_buttons()
+        self._update_fold_state()
 
     def _update_history_buttons(self):
         drawing = bool(self.canvas.temp_vertices)
@@ -3461,6 +3556,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._restore_snapshot(snap)
         self._refresh_after_change(f"{verb}: {description}")
         self._update_history_buttons()
+        self._update_fold_state()
 
     def on_clear_all(self):
         reply = QMessageBox.question(self, "Clear All",
@@ -3748,6 +3844,49 @@ class SeismicSurveyDesigner(QMainWindow):
     # FOLD SLOTS
     # ----------------------------------------------------------
 
+    def _fold_direction(self) -> tuple:
+        """(direction in degrees from north, id of the grid it comes from or 0)."""
+        if not self._chk_fold_auto.isChecked():
+            return self._fold_dir.value(), 0
+        for grid_id in reversed(self._grid_ids()):
+            for l in self.data.receiver_lines:
+                if l.grid_id == grid_id and l.vertices[0] != l.vertices[-1]:
+                    (x0, y0), (x1, y1) = l.vertices[0], l.vertices[-1]
+                    return round(float(np.degrees(np.arctan2(x1 - x0, y1 - y0))) % 360, 4), grid_id
+        return 90.0, 0
+
+    def _fold_is_stale(self) -> bool:
+        """True if the survey, bin size or bin direction changed since the fold map
+        was calculated. Undoing the change makes the map valid again."""
+        return self.data.fold_full is not None and (
+            self._current_snap is not self._fold_snap
+            or self._bin_spin.value() != self.data.fold_bin_size
+            or bin_turn(self._fold_direction()[0]) != self.data.fold_turn)
+
+    def _update_fold_state(self):
+        """Refresh the direction text and the out-of-date warning."""
+        direction, grid_id = self._fold_direction()
+        auto = self._chk_fold_auto.isChecked()
+        self._fold_dir.setEnabled(not auto)
+        if auto:
+            self._fold_dir.blockSignals(True)
+            self._fold_dir.setValue(direction)
+            self._fold_dir.blockSignals(False)
+        self._fold_dir_info.setText(f"Direction from grid {grid_id}" if grid_id else
+                                    "No 3D grid: bins run north-south" if auto else
+                                    "Direction typed by you")
+        stale = self._fold_is_stale()
+        self._btn_stale.setVisible(stale and self.canvas._show_fold
+                                   and self.canvas._fold_source == 'survey')
+        self._btn_stale.adjustSize()
+        self._update_statistics()
+
+    def _on_fold_direction_changed(self, *_):
+        self.canvas.bin_turn = bin_turn(self._fold_direction()[0])
+        self._update_fold_state()
+        if self.canvas._show_bin_grid and self.data.fold_full is None:
+            self.canvas.redraw_all(self.data)
+
     def on_calculate_fold(self):
         src_all = self.data.all_source_points()
         rec_all = self.data.all_receiver_points()
@@ -3763,6 +3902,10 @@ class SeismicSurveyDesigner(QMainWindow):
         src_xy = src_all[['x', 'y']].values.astype(np.float64)
         rec_xy = rec_all[['x', 'y']].values.astype(np.float64)
         n_pairs = len(src_xy) * len(rec_xy)
+        # Work in the straight frame of the bins; offsets are the same in both
+        turn = bin_turn(self._fold_direction()[0])
+        if turn:
+            src_xy, rec_xy = (rotate_clockwise(q, -turn, (0, 0)) for q in (src_xy, rec_xy))
 
         self._status_lbl.setText(
             f"Calculating fold map…  "
@@ -3770,16 +3913,18 @@ class SeismicSurveyDesigner(QMainWindow):
         QApplication.processEvents()
 
         try:
-            fold, x_edges, y_edges = calculate_fold_map(src_xy, rec_xy, bin_size)
+            fold, x_edges, y_edges = calculate_fold_map(
+                src_xy, rec_xy, bin_size, nudge=0.001 if turn else 0.0)
             self.data.fold_full = fold
+            self.data.fold_turn = turn
+            self._fold_snap = self._current_snap
             self.data.fold_x_edges = x_edges
             self.data.fold_y_edges = y_edges
 
             # Also compute offset maps immediately
             self._recalc_offset_folds(src_xy, rec_xy)
-            self._update_statistics()
-
             self._mark_fold_visible(True)
+            self._update_fold_state()
             self.canvas._fold_type = 'full'
             self.canvas._fold_vmax = self._vmax_spin.value()
             self.canvas.redraw_all(self.data)
@@ -3806,6 +3951,9 @@ class SeismicSurveyDesigner(QMainWindow):
                 return
             src_xy = src_all[['x', 'y']].values.astype(np.float64)
             rec_xy = rec_all[['x', 'y']].values.astype(np.float64)
+            if self.data.fold_turn:
+                src_xy, rec_xy = (rotate_clockwise(q, -self.data.fold_turn, (0, 0))
+                                  for q in (src_xy, rec_xy))
         if self.data.fold_x_edges is None:
             return
         fn, fm, ff, nmax, fmin, fmax = calculate_offset_fold_maps(
@@ -3821,6 +3969,10 @@ class SeismicSurveyDesigner(QMainWindow):
         if self.data.fold_full is None:
             QMessageBox.warning(self, "Warning",
                                 "Calculate the fold map first.")
+            return
+        if self._fold_is_stale():
+            QMessageBox.warning(self, "Warning",
+                                "The fold map is out of date. Calculate it again first.")
             return
         mode = 'manual' if self._rad_manual.isChecked() else 'auto'
         near_t, far_t, far_max_t = None, None, None
@@ -3860,6 +4012,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._chk_fold.blockSignals(True)
         self._chk_fold.setChecked(show)
         self._chk_fold.blockSignals(False)
+        self._update_fold_state()
 
     def _set_fold_visible(self, show: bool):
         self._mark_fold_visible(show)
@@ -3894,6 +4047,10 @@ class SeismicSurveyDesigner(QMainWindow):
             QMessageBox.warning(self, "Warning",
                                 "No fold map to export. Calculate the fold map first.")
             return
+        if self._fold_is_stale() and QMessageBox.question(
+                self, "Export Fold Map", "The fold map is out of date. Export it anyway?",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
 
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Fold Map CSV", f"fold_{fold_type}.csv",
@@ -3902,7 +4059,7 @@ class SeismicSurveyDesigner(QMainWindow):
             return
         try:
             export_fold_to_csv(fold_arr, self.data.fold_x_edges,
-                               self.data.fold_y_edges, path)
+                               self.data.fold_y_edges, path, self.data.fold_turn)
             self._status_lbl.setText(f"Fold map exported: {path}")
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
@@ -3959,7 +4116,9 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas.redraw_all(self.data)
         max_fold = int(stacked['fold'].max())
         self._status_lbl.setText(
-            f"Stacked A+B complete. Max fold = {max_fold}")
+            f"Stacked A+B complete. Max fold = {max_fold}"
+            + (f"  (Map B moved {stacked['shift']:.1f} m to line up with the bins of Map A)"
+               if stacked['shift'] > 0.1 else ""))
 
     def on_fold_source_changed(self):
         """Called when any display-source radio button is toggled."""
@@ -3988,6 +4147,7 @@ class SeismicSurveyDesigner(QMainWindow):
             return
 
         self.canvas._fold_source = src
+        self._update_fold_state()
         if check[src] is not None:
             self._set_fold_visible(True)
         elif self.canvas._show_fold:
@@ -4106,6 +4266,8 @@ class SeismicSurveyDesigner(QMainWindow):
             lines += [
                 "",
                 f"FOLD MAP  (bin = {self.data.fold_bin_size:.0f} m)",
+                *(["  ** OUT OF DATE: recalculate **"] if self._fold_is_stale() else []),
+                f"  Direction   : {90 + self.data.fold_turn:>8.1f} deg",
                 f"  Min fold    : {s['fold_min']:>8d}",
                 f"  Max fold    : {s['fold_max']:>8d}",
                 f"  Mean fold   : {s['fold_mean']:>8.2f}",
@@ -4201,6 +4363,10 @@ class SeismicSurveyDesigner(QMainWindow):
                 state = pickle.load(f)
             self._apply_state(state)
             self._reset_history()
+            if state.get('fold_stale'):
+                self._fold_snap = None
+            self.canvas.bin_turn = bin_turn(self._fold_direction()[0])
+            self._update_fold_state()
             self.canvas.redraw_all(self.data)
             self._update_lines_list()
             self._update_statistics()
@@ -4249,6 +4415,10 @@ class SeismicSurveyDesigner(QMainWindow):
             # Fold (numpy arrays stored natively by pickle)
             'fold_bin_size':       self.data.fold_bin_size,
             'fold_full':           self.data.fold_full,
+            'fold_turn':           self.data.fold_turn,
+            'fold_auto_direction': self._chk_fold_auto.isChecked(),
+            'fold_direction':      self._fold_dir.value(),
+            'fold_stale':          self._fold_is_stale(),
             'fold_near':           self.data.fold_near,
             'fold_mid':            self.data.fold_mid,
             'fold_far':            self.data.fold_far,
@@ -4431,6 +4601,9 @@ class SeismicSurveyDesigner(QMainWindow):
         # --- Fold ---
         self.data.fold_bin_size      = state.get('fold_bin_size', DEFAULT_BIN_SIZE)
         self.data.fold_full          = state.get('fold_full')
+        self.data.fold_turn          = state.get('fold_turn', 0.0)
+        self._fold_dir.setValue(state.get('fold_direction', 90.0))
+        self._chk_fold_auto.setChecked(state.get('fold_auto_direction', True))
         self.data.fold_near          = state.get('fold_near')
         self.data.fold_mid           = state.get('fold_mid')
         self.data.fold_far           = state.get('fold_far')
