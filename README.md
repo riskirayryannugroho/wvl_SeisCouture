@@ -20,7 +20,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Snap to road/track.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
 - **Smoothing** of free-hand lines (Chaikin) when snapping is off.
 - **Single arbitrary source/receiver points**, point deletion, and deletion of a selected line.
-- **Undo / redo** of every survey change (drawing, infill, deletes, CSV imports), up to 50 steps. While drawing, undo takes back the last vertex.
+- **Undo / redo** of every survey change (drawing, 3D grids, infill, deletes, CSV imports), up to 50 steps. While drawing, undo takes back the last vertex.
 - Automatic SP numbering: source line *n* starts at `1000·n + 1`, receiver line *n* at `5000 + 1000·(n−1) + 1`, and arbitrary points at 9001 (sources) or 19001 (receivers). Line ids are never reused after a line is deleted.
 
 **3D grids**
