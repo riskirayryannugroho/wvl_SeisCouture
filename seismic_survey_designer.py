@@ -71,7 +71,8 @@ UNDO_LIMIT = 50             # number of edits that can be undone
 # General tabs, in display order
 TAB_FILE, TAB_DISPLAY, TAB_DESIGN, TAB_TOOLS, TAB_HELP = range(5)
 # Sections of the Survey Design tab
-SEC_ADD, SEC_GRID, SEC_SNAP, SEC_INFILL, SEC_DELETE = range(5)
+SEC_ADD, SEC_GRID, SEC_TEMPLATE, SEC_SNAP, SEC_INFILL, SEC_DELETE = range(6)
+STACKING_ENABLED = False      # stacking of fold maps A + B is under maintenance
 MODE_SECTION = {'delete_point': SEC_DELETE, 'delete_line': SEC_DELETE,
                 'delete_rect': SEC_DELETE, 'delete_poly': SEC_DELETE,
                 'grid_area': SEC_GRID, 'move_grid': SEC_GRID,
@@ -2048,6 +2049,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._design_box = self._make_sections([      # order = SEC_* constants
             ("Add sources and receivers", self._build_add_page()),
             ("Create 3D grid",            self._build_grid_page()),
+            ("Shot template / swath",     self._build_template_page()),
             ("Snap to road",              self._build_snap_page()),
             ("Infill sources",            self._build_infill_page()),
             ("Delete",                    self._build_delete_page()),
@@ -2216,6 +2218,47 @@ class SeismicSurveyDesigner(QMainWindow):
         }
         self._grid_area_known = False     # becomes True once the area has been chosen
         self._grid_made = None            # (settings, grid id) of the newest grid
+        lay.addStretch()
+        return w
+
+    @staticmethod
+    def _maintenance_note(text: str) -> QLabel:
+        note = QLabel(f"🚧 <b>Under maintenance</b><br>{text}")
+        note.setWordWrap(True)
+        note.setStyleSheet("background:#ffe3b0; color:#7a3d00; padding:6px;"
+                           " border:1px solid #d08a2e; border-radius:3px;")
+        return note
+
+    def _build_template_page(self) -> QWidget:
+        """Placeholder: shows the planned settings, all disabled.
+
+        Plan: each salvo (sources between two rolls) records only into its own
+        template. Fold is then calculate_fold_map() per salvo with that salvo's
+        live receivers, summed on shared bin edges. In the full-fold area:
+          inline fold = receivers per line * receiver spacing / (2 * source line spacing)
+          cross-line fold = receiver lines / 2   (every source shot once)
+        """
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+        lay.addWidget(self._maintenance_note(
+            "This will set which receivers are live for each shot, and roll them across the "
+            "survey. Until then, the fold map counts every receiver as live for every shot."))
+
+        self._template_group = QGroupBox("Planned settings")
+        gl = QGridLayout(self._template_group)
+        for row, (label, value) in enumerate([
+                ("Receiver lines in template:", 8), ("Live receivers per line:", 96),
+                ("Roll along (source lines):", 1), ("Roll across (receiver lines):", 1)]):
+            sb = QSpinBox()
+            sb.setRange(1, 10000)
+            sb.setValue(value)
+            gl.addWidget(QLabel(label), row, 0)
+            gl.addWidget(sb, row, 1)
+        gl.addWidget(QPushButton("Apply Template"), 4, 0, 1, 2)
+        self._template_group.setEnabled(False)
+        lay.addWidget(self._template_group)
         lay.addStretch()
         return w
 
@@ -2493,6 +2536,10 @@ class SeismicSurveyDesigner(QMainWindow):
 
         self._btn_stack_folds = QPushButton("Stack A + B")
         ll.addWidget(self._btn_stack_folds)
+        if not STACKING_ENABLED:
+            self._btn_stack_folds.setEnabled(False)
+            ll.addWidget(self._maintenance_note(
+                "Stacking is switched off for now. You can still load and view maps A and B."))
         lay.addWidget(lg)
 
         fd = QGroupBox("Map to Show")
@@ -2505,6 +2552,7 @@ class SeismicSurveyDesigner(QMainWindow):
         for rb in [self._rad_src_survey, self._rad_src_A,
                    self._rad_src_B, self._rad_src_stacked]:
             fdl.addWidget(rb)
+        self._rad_src_stacked.setEnabled(STACKING_ENABLED)
         lay.addWidget(fd)
 
         lay.addStretch()
@@ -4615,6 +4663,8 @@ class SeismicSurveyDesigner(QMainWindow):
         self.data.fold_map_B         = state.get('fold_map_B')
         self.data.fold_stacked       = state.get('fold_stacked')
         fold_source = state.get('fold_source', 'survey')
+        if fold_source == 'stacked' and not STACKING_ENABLED:
+            fold_source = 'survey'
         self.canvas._fold_source = fold_source
         # Restore radio button selection
         rb_map = {'survey':   self._rad_src_survey,

@@ -52,7 +52,11 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
 - **Offset classes (near / mid / far)**: either automatic (33rd/66th percentile of all offsets) or manual thresholds. Offset is the full source–receiver distance.
 - A choice of colour maps (or your own three colours), adjustable scale and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
-- **Fold map files**: export any fold map to CSV, load two fold maps (A and B), and **stack** them onto a union grid. This is useful for combining two survey phases.
+- **Fold map files**: export any fold map to CSV, and load two fold maps (A and B) to view them. 🚧 **Stacking A + B is under maintenance** and switched off for now.
+
+**Shot template / swath** 🚧 *under maintenance*
+- Planned: choose which receivers are live for each shot (receiver lines × receivers per line) and roll that template across the survey. The section is visible, but its settings are switched off.
+- Until then, the fold map counts **every receiver as live for every shot**, so it can be much higher than the fold of a real template survey.
 
 **Data in and out**
 - Import existing source/receiver stations from CSV.
@@ -153,13 +157,14 @@ The window has five general tabs along the top. The sidebar shows all the tools 
 
 - **File**: save and load sessions; import and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); export sources, receivers and fold maps to CSV.
 - **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, scale maximum and opacity, and save a Home view. Symbols and colours are saved with the session.
-- **Survey Design**: has five sections, with the list of digitized lines and points below them (double-click an item to delete it).
+- **Survey Design**: has six sections, with the list of digitized lines and points below them (double-click an item to delete it).
   - *Add sources and receivers*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing.
   - *Create 3D grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre.
+  - *Shot template / swath*: 🚧 under maintenance.
   - *Snap to road*: the on/off switch, the snap layer and the max snap distance (default 25 m).
   - *Infill sources*: pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
-- **Tools**: *Fold map* (bin size, bin direction, calculate, full/near/mid/far), *Offset classes* (auto or manual near/far thresholds), *Compare maps* (load, stack and choose between maps A and B) and *Statistics*.
+- **Tools**: *Fold map* (bin size, bin direction, calculate, full/near/mid/far), *Offset classes* (auto or manual near/far thresholds), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
 - **Help**: empty for now.
 
 ### Tools and keyboard shortcuts
@@ -229,7 +234,7 @@ x_center,y_center,fold
 480012.5,4730012.5,3
 ```
 
-Only non-zero bins are written. On load, the bin size is inferred from the spacing of the bin centres. If the bins are turned, two more columns are written, `bin_direction` (degrees from north) and `bin_size`; the centres are always real map coordinates. Two maps can only be stacked if they have the same bin size and bin direction. Map B then moves to the nearest bin of map A, by at most half a bin each way.
+Only non-zero bins are written. On load, the bin size is inferred from the spacing of the bin centres. If the bins are turned, two more columns are written, `bin_direction` (degrees from north) and `bin_size`; the centres are always real map coordinates. Stacking is under maintenance; two maps can only be stacked if they have the same bin size and bin direction. Map B then moves to the nearest bin of map A, by at most half a bin each way.
 
 ### Session file (`.ssd`)
 
