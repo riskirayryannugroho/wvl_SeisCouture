@@ -146,6 +146,16 @@ def main():
 
     win.close()
 
+    # New project: preview of a slanted 3D grid over the basemap
+    win = ssd.SeismicSurveyDesigner()
+    win.resize(1500, 900)
+    win.show()
+    open_with(win.on_load_geotiff, os.path.join(EX, 'example_basemap.tif'))
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_GRID)
+    win._grid_layout_combo.setCurrentIndex(2)       # 26.6 degrees
+    shot(app, win, '08_grid_slant.png')
+    win.close()
+
 
 if __name__ == '__main__':
     main()
