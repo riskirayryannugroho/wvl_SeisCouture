@@ -65,6 +65,7 @@ REC_LINE_COLORS = ['#377eb8', '#4daf4a', '#00ced1', '#1f78b4', '#006d2c',
                    '#0570b0', '#2ca25f', '#6a3d9a']
 
 MIN_UI_FONT_PT = 10         # smallest application font size
+INFILL_MIN_DIST = 1.0       # m; infill skips positions this close to an existing source
 UNDO_LIMIT = 50             # number of edits that can be undone
 
 # General tabs, in display order
@@ -694,27 +695,57 @@ def _find_nearest_line(mx, my, data, tolerance, include_src=True, include_rec=Tr
             'x': df['x'].values[mask], 'y': df['y'].values[mask]}
 
 
-def infill_points_on_line(rec_xyz: np.ndarray, factor: int = 1, mode: str = 'between',
+def receiver_interval(rec_xyz: np.ndarray) -> float:
+    """Usual distance between neighbouring receivers (0 for fewer than two)."""
+    gaps = np.hypot(np.diff(rec_xyz[:, 0]), np.diff(rec_xyz[:, 1]))
+    gaps = gaps[gaps > 0]
+    return max(round(float(np.median(gaps)), 1), 0.1) if len(gaps) else 0.0
+
+
+def infill_step(spacing: float, interval: float) -> tuple:
+    """(source spacing in receiver intervals, whether it is a whole multiple or
+    fraction). Within 2 % of one counts as exact: receivers on a bend are
+    slightly closer in a straight line than along the road."""
+    step = spacing / interval
+    exact = float(round(step)) if step >= 1 else 1.0 / round(1.0 / step)
+    return (exact, True) if abs(step - exact) <= 0.02 * exact else (step, False)
+
+
+def infill_points_on_line(rec_xyz: np.ndarray, spacing: float, mode: str = 'between',
                           max_gap_factor: float = 3.0) -> np.ndarray:
-    """Source positions for infill along one receiver line.
+    """Source positions every *spacing* metres along one receiver line.
 
     rec_xyz : (N, 3) receiver x, y, z ordered along the line.
-    factor  : 1 = one source per receiver interval, 2 = every second interval, ...
-    mode    : 'same'    - on top of every factor-th receiver
-              'between' - midway between receivers, in every factor-th gap
-    Gaps longer than max_gap_factor x the median gap (line breaks, or two lines
-    in one CSV without a Line column) get no 'between' source.
+    mode    : 'same'    - start on the first receiver
+              'between' - start midway between receivers
+    A whole multiple of the receiver interval therefore stays on (or midway
+    between) receivers all along the line. A gap where receivers are missing is
+    filled at the same spacing, unless it is longer than max_gap_factor x the
+    receiver interval (a line break, or two lines in one CSV without a Line column).
     Returns an (M, 3) array.
     """
-    rec_xyz = np.asarray(rec_xyz, dtype=np.float64).reshape(-1, 3)
-    if mode == 'same':
-        return rec_xyz[::factor]
-    if len(rec_xyz) < 2:
-        return np.empty((0, 3))
-    gaps = np.hypot(np.diff(rec_xyz[:, 0]), np.diff(rec_xyz[:, 1]))
-    mids = (rec_xyz[:-1] + rec_xyz[1:]) / 2.0
-    keep = gaps <= max_gap_factor * np.median(gaps)
-    return mids[::factor][keep[::factor]]
+    rec = np.asarray(rec_xyz, dtype=np.float64).reshape(-1, 3)
+    if len(rec) > 1:                      # ignore repeated receivers
+        moved = np.hypot(np.diff(rec[:, 0]), np.diff(rec[:, 1])) > 0
+        rec = rec[np.concatenate([[True], moved])]
+    if len(rec) < 2:
+        return rec.copy() if mode == 'same' else np.empty((0, 3))
+
+    interval = receiver_interval(rec)
+    step, _ = infill_step(spacing, interval)
+    gaps = np.hypot(np.diff(rec[:, 0]), np.diff(rec[:, 1]))
+    # Station number of every receiver: 0, 1, 2 ... counting missing ones too
+    stations = np.concatenate([[0.0], np.cumsum(np.maximum(1, np.round(gaps / interval)))])
+    start = 0.0 if mode == 'same' else min(step, 1.0) / 2.0
+    n = int(np.floor((stations[-1] - start) / step + 1e-9)) + 1
+    at = np.minimum(start + np.arange(max(n, 0)) * step, stations[-1])
+
+    seg = np.clip(np.searchsorted(stations, at + 1e-9, side='right') - 1, 0, len(gaps) - 1)
+    on_receiver = np.abs(at - np.round(at)) < 1e-6
+    on_receiver &= np.isin(np.round(at), stations)
+    keep = on_receiver | (gaps[seg] <= max_gap_factor * interval)
+    at = at[keep]
+    return np.column_stack([np.interp(at, stations, rec[:, k]) for k in range(3)])
 
 
 # ============================================================
@@ -784,6 +815,8 @@ class MapCanvas(FigureCanvasQTAgg):
         self._fold_vmax: int = 100
         self.style: dict = dict(DEFAULT_STYLE)   # symbols and fold colours (Display tab)
         self._colorbar = None
+        self._preview_pts = None      # (M, 3) planned infill sources, or None
+        self._preview_artist = None
 
         # Home extent (user-saved view)
         self._home_xlim = None
@@ -1113,7 +1146,9 @@ class MapCanvas(FigureCanvasQTAgg):
                             c='darkblue', zorder=9, alpha=0.95,
                             **self._marker_kw('rec', single=True))
 
-        # --- 10. In-progress rubber-band ---
+        # --- 10. Infill preview, in-progress rubber-band ---
+        self._preview_artist = None      # cleared with the axes
+        self._draw_preview()
         self._update_temp_drawing()
 
         # Restore view
@@ -1122,6 +1157,26 @@ class MapCanvas(FigureCanvasQTAgg):
             self.ax.set_ylim(ylim)
 
         self.draw_idle()
+
+    def set_preview(self, pts):
+        """Show planned infill sources as hollow symbols (None or empty = hide)."""
+        if self._preview_artist is not None:
+            self._preview_artist.remove()
+            self._preview_artist = None
+        self._preview_pts = pts
+        self._draw_preview()
+        self.draw_idle()
+
+    def _draw_preview(self):
+        if self._preview_pts is None or len(self._preview_pts) == 0:
+            return
+        kw = self._marker_kw('src')
+        kw['s'] = (1.5 * self.style['src_size']) ** 2
+        look = (dict(color='red') if kw['marker'] in UNFILLED_MARKERS
+                else dict(facecolors='white', edgecolors='red'))
+        self._preview_artist = self.ax.scatter(
+            self._preview_pts[:, 0], self._preview_pts[:, 1],
+            linewidths=1.0, zorder=10, **kw, **look)
 
     def _marker_kw(self, kind: str, single: bool = False) -> dict:
         """scatter() symbol arguments for 'src' or 'rec' stations. Points placed
@@ -1401,6 +1456,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._connect_signals()
         self._reset_history()
         self._update_statistics()
+        self._update_infill_preview()
         self.setWindowTitle("Seismic Survey Designer")
         self.resize(1500, 950)
 
@@ -1848,22 +1904,26 @@ class SeismicSurveyDesigner(QMainWindow):
         il.addWidget(self._infill_line_combo)
 
         fr = QHBoxLayout()
-        fr.addWidget(QLabel("Factor:"))
-        self._infill_factor = QSpinBox()
-        self._infill_factor.setRange(1, 10)
-        self._infill_factor.setValue(1)
-        self._infill_factor.setToolTip(
-            "1 = one source per receiver interval (same interval as receivers)\n"
-            "2 = one source every second receiver interval (double interval)")
-        fr.addWidget(self._infill_factor)
-        fr.addStretch()
+        fr.addWidget(QLabel("Source spacing (m):"))
+        self._infill_spacing = QDoubleSpinBox()
+        self._infill_spacing.setRange(1.0, 10000.0)
+        self._infill_spacing.setDecimals(1); self._infill_spacing.setSingleStep(5.0)
+        self._infill_spacing.setValue(DEFAULT_SRC_INTERVAL)
+        self._infill_spacing.setToolTip("Distance between new sources along the receiver line")
+        fr.addWidget(self._infill_spacing)
         il.addLayout(fr)
 
-        self._rad_infill_between = QRadioButton("In between  (midway between receivers)")
-        self._rad_infill_same    = QRadioButton("Same  (on receiver positions)")
+        self._rad_infill_between = QRadioButton("In between receivers")
+        self._rad_infill_same    = QRadioButton("On receivers")
         self._rad_infill_between.setChecked(True)
         il.addWidget(self._rad_infill_between)
         il.addWidget(self._rad_infill_same)
+
+        self._infill_info = QLabel()
+        self._infill_info.setWordWrap(True)
+        self._infill_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._infill_info.setMinimumHeight(6 * self.fontMetrics().height())
+        il.addWidget(self._infill_info)
 
         self._btn_infill = QPushButton("Create Infill Sources")
         self._btn_infill.setToolTip("Adds one new source line per receiver line")
@@ -2200,6 +2260,12 @@ class SeismicSurveyDesigner(QMainWindow):
         for rb in [self._rad_del_src, self._rad_del_rec, self._rad_del_both]:
             rb.toggled.connect(self._on_delete_target_changed)
         self._btn_infill.clicked.connect(self.on_create_infill)
+        for signal in [self._infill_line_combo.currentIndexChanged,
+                       self._infill_spacing.valueChanged,
+                       self._rad_infill_same.toggled,
+                       self._design_box.currentChanged,
+                       self._main_tabs.currentChanged]:
+            signal.connect(lambda *_: self._update_infill_preview())
 
         # File tab
         self._btn_save_session.clicked.connect(self.on_save_session)
@@ -2651,6 +2717,7 @@ class SeismicSurveyDesigner(QMainWindow):
 
     def _update_infill_combo(self):
         current = self._infill_line_combo.currentText()
+        self._infill_line_combo.blockSignals(True)
         self._infill_line_combo.clear()
         choices = self._receiver_line_choices()
         if choices:
@@ -2660,29 +2727,82 @@ class SeismicSurveyDesigner(QMainWindow):
         idx = self._infill_line_combo.findText(current)
         if idx >= 0:
             self._infill_line_combo.setCurrentIndex(idx)
+        self._infill_line_combo.blockSignals(False)
+        self._update_infill_preview()
+
+    def _plan_infill(self) -> list:
+        """What *Create* would add with the current settings, one entry per chosen
+        receiver line. The map preview and the created lines both come from here."""
+        choices = self._receiver_line_choices()
+        sel = self._infill_line_combo.currentIndex()
+        targets = choices if sel <= 0 else choices[sel - 1:sel]
+        spacing = self._infill_spacing.value()
+        mode = 'same' if self._rad_infill_same.isChecked() else 'between'
+        existing = self.data.all_source_points()[['x', 'y']].to_numpy(dtype=np.float64)
+        tree = cKDTree(existing) if len(existing) else None
+
+        plan = []
+        for label, rec_df in targets:
+            rec_xyz = rec_df[['x', 'y', 'z']].to_numpy(dtype=np.float64)
+            pts = infill_points_on_line(rec_xyz, spacing, mode)
+            n_all = len(pts)
+            if tree is not None and n_all:
+                pts = pts[tree.query(pts[:, :2])[0] > INFILL_MIN_DIST]
+            interval = receiver_interval(rec_xyz)
+            plan.append({
+                'label': label, 'rec_xyz': rec_xyz, 'pts': pts,
+                'skipped': n_all - len(pts), 'interval': interval,
+                'aligned': interval == 0 or infill_step(spacing, interval)[1],
+            })
+        return plan
+
+    def _update_infill_preview(self):
+        """Refresh the map preview and its summary; both exist only while the
+        Infill section is open."""
+        if (self._main_tabs.currentIndex() != TAB_DESIGN
+                or self._design_box.currentIndex() != SEC_INFILL):
+            if self.canvas._preview_pts is not None:
+                self.canvas.set_preview(None)
+            return
+
+        plan = self._plan_infill()
+        n = sum(len(p['pts']) for p in plan)
+        skipped = sum(p['skipped'] for p in plan)
+        self.canvas.set_preview(np.vstack([p['pts'] for p in plan]) if n else None)
+        self._btn_infill.setEnabled(n > 0)
+
+        if not plan:
+            self._infill_info.setText("No receiver lines yet. Import a receiver CSV "
+                                      "or draw a receiver line first.")
+            return
+        n_lines = sum(len(p['pts']) > 0 for p in plan)
+        text = (f"<b>Preview: {n} new source{'s' * (n != 1)}</b> on {n_lines} "
+                f"line{'s' * (n_lines != 1)}" if n else "<b>Preview: nothing to add</b>")
+        rec = sorted({p['interval'] for p in plan if p['interval'] > 0})
+        if rec:
+            text += "<br>Receivers are every " + (
+                f"{rec[0]:g} m" if len(rec) == 1 else f"{rec[0]:g}–{rec[-1]:g} m")
+        if skipped:
+            text += f"<br>{skipped} skipped: a source is already there"
+        if not all(p['aligned'] for p in plan):
+            text += ("<br><span style='color:#b35900'>Not a multiple of the receiver "
+                     "spacing, so positions will shift along the line</span>")
+        self._infill_info.setText(text)
 
     def on_create_infill(self):
-        """Create one source line per chosen receiver line, at receiver
-        positions ('same') or midway between them ('between'), every
-        factor-th receiver interval."""
-        choices = self._receiver_line_choices()
-        if not choices:
+        """Create one source line per chosen receiver line, as previewed."""
+        plan = self._plan_infill()
+        if not plan:
             QMessageBox.warning(self, "Warning",
                                 "No receiver lines. Load a receiver CSV or digitize receiver lines first.")
             return
-        sel = self._infill_line_combo.currentIndex()
-        targets = choices if sel <= 0 else [choices[sel - 1]]
-        factor = self._infill_factor.value()
-        mode = 'same' if self._rad_infill_same.isChecked() else 'between'
+        spacing = self._infill_spacing.value()
 
         made, n_pts = [], 0
-        for rec_label, rec_df in targets:
-            rec_xyz = rec_df[['x', 'y', 'z']].to_numpy(dtype=np.float64)
-            pts = infill_points_on_line(rec_xyz, factor, mode)
+        for p in plan:
+            pts, rec_xyz, rec_label = p['pts'], p['rec_xyz'], p['label']
             if len(pts) == 0:
                 continue
-            gaps = np.hypot(np.diff(rec_xyz[:, 0]), np.diff(rec_xyz[:, 1]))
-            rec_interval = float(np.median(gaps)) if len(gaps) else 0.0
 
             line_id = self._next_line_id(self.data.source_lines)
             start_sp = 1000 * line_id + 1
@@ -2698,18 +2818,17 @@ class SeismicSurveyDesigner(QMainWindow):
                 label=f"SrcLine {line_id} (infill {rec_label})",
                 vertices=[tuple(p) for p in rec_xyz[:, :2]],
                 points_df=points_df,
-                interval=rec_interval * factor,
+                interval=spacing,
                 snapped=False,
                 color=SRC_LINE_COLORS[n % len(SRC_LINE_COLORS)]))
             made.append(line_id)
             n_pts += len(pts)
 
         if not made:
-            self._status_lbl.setText("Infill produced no sources (receiver lines too short?)")
+            self._status_lbl.setText("Infill: nothing to add (sources already there, or line too short)")
             return
         self._after_edit(
-            f"Infill: {len(made)} source line(s), {n_pts} sources  "
-            f"(factor {factor}, {'on receivers' if mode == 'same' else 'in between'})")
+            f"Infill: {len(made)} source line(s), {n_pts} sources every {spacing:g} m")
 
     # ----------------------------------------------------------
     # UNDO / REDO

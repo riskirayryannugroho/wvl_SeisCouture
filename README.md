@@ -28,11 +28,15 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Delete a whole line** by clicking it on the map. The line under the cursor is highlighted. This works for digitized lines and for CSV-loaded lines (grouped by their `Line` column).
 - **Delete by rectangle** (drag a box) or **by polygon** (click vertices, then right-click to close). You confirm before anything is removed.
 - **Source infill on receiver lines**: generates a source line along one receiver line, or along all of them at once.
-  - **Factor 1** puts a source at every receiver interval; **factor 2** at every second interval (double the receiver interval).
-  - **In between** places sources midway between receivers; **Same** places them on the receiver positions.
-  - In *In between* mode, no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
+  - Set the **source spacing in metres**. It can be wider or closer than the receiver spacing.
+  - **In between receivers** starts midway between two receivers; **On receivers** starts on the first receiver. A whole multiple of the receiver spacing keeps that position along the whole line.
+  - A **live preview** shows the planned sources as hollow symbols, with their number, before you create them.
+  - Positions within 1 m of an existing source are skipped, so repeating an infill never makes duplicates.
+  - Missing receivers are bridged at the same spacing, but no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
 
-![Survey Design tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
+![Infill section: preview of 86 new sources every 50 m along one receiver line](docs/screenshots/07_infill_preview.png)
+
+![Survey Design tab: infill sources every 50 m between receivers, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
 
 **Fold analysis**
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
@@ -142,7 +146,7 @@ The window has five general tabs along the top. The sidebar shows all the tools 
 - **Survey Design**: has four sections, with the list of digitized lines and points below them (double-click an item to delete it).
   - *Add sources and receivers*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing.
   - *Snap to road*: the on/off switch, the snap layer and the max snap distance (default 25 m).
-  - *Infill sources*: pick a receiver line (or all of them), the factor (1 = same interval as the receivers, 2 = double), and the mode (*In between* or *Same*), then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can delete it like any other line.
+  - *Infill sources*: pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
 - **Tools**: *Fold map* (bin size, calculate, full/near/mid/far), *Offset classes* (auto or manual near/far thresholds), *Compare maps* (load, stack and choose between maps A and B) and *Statistics*.
 - **Help**: empty for now.

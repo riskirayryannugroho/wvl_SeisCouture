@@ -122,19 +122,22 @@ def main():
     shot(app, win, '06_display.png')
     win._on_reset_style()
 
-    # Survey Design tab: infill sources between receivers on CSV line 1 (factor 2),
+    # Survey Design tab: infill sources between receivers on CSV line 1 (every 50 m),
     # with a receiver delete polygon in progress
     win.on_bin_grid_toggled(False)
     win._set_fold_visible(False)
     win._infill_line_combo.setCurrentIndex(1)
-    win._infill_factor.setValue(2)
+    win._infill_spacing.setValue(50)
     win._rad_infill_between.setChecked(True)
-    win.on_create_infill()
-    win._rad_del_rec.setChecked(True)
-    win._act_del_poly.trigger()          # also opens Survey Design > Delete
     ex, ey = roads.geometry['East Track'].intersection(roads.geometry['Ridge Road']).coords[0]
     ax.set_xlim(ex - 1300, ex + 500)
     ax.set_ylim(ey - 700, ey + 700)
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_INFILL)
+    win.canvas.redraw_all(win.data)
+    shot(app, win, '07_infill_preview.png')
+    win.on_create_infill()
+    win._rad_del_rec.setChecked(True)
+    win._act_del_poly.trigger()          # also opens Survey Design > Delete
     win.canvas.temp_vertices = [(ex - 1150, ey - 250), (ex - 700, ey - 420),
                                 (ex - 380, ey - 120), (ex - 650, ey + 230),
                                 (ex - 1100, ey + 150)]
