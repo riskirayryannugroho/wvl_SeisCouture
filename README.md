@@ -26,7 +26,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 **3D grids**
 - **Orthogonal** or **slant** layouts (18.4°, 26.6°, 45° or any angle), with their own line and station spacings.
 - Draw the area on the map or type its size, centre and direction. A live preview shows the grid and its station counts before you create it.
-- **Move a grid later** by dragging it on the map, or by an exact distance. Infill sources made on its receiver lines move with it.
+- **Move or rotate a grid later** by dragging it on the map, or by an exact distance or angle. Infill sources made on its receiver lines follow.
 - Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins.
 
 ![Create 3D grid: preview of a slanted grid over the basemap](docs/screenshots/08_grid_slant.png)
@@ -153,7 +153,7 @@ The window has five general tabs along the top. The sidebar shows all the tools 
 - **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, scale maximum and opacity, and save a Home view. Symbols and colours are saved with the session.
 - **Survey Design**: has five sections, with the list of digitized lines and points below them (double-click an item to delete it).
   - *Add sources and receivers*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing.
-  - *Create 3D grid*: the layout, the spacings, the area, and moving a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* acts on the newest grid; dragging moves the grid you grab.
+  - *Create 3D grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre. Fold map bins always run north-south, so they do not line up with a rotated grid.
   - *Snap to road*: the on/off switch, the snap layer and the max snap distance (default 25 m).
   - *Infill sources*: pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
@@ -180,7 +180,8 @@ The shortcuts work from any tab. A drawing or delete shortcut also opens its sec
 | ✂ Whole line | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
 | ⬚ In a box | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
 | ⬠ In a polygon | `Shift+B` | Click the corners, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
-| ✥ Drag grid on map | `M` | Grab a 3D grid, or its preview, and drag it. |
+| ✥ Drag to move | `M` | Grab a 3D grid, or its preview, and drag it. |
+| ↻ Drag to rotate | `T` | Grab a 3D grid, or its preview, and drag it around its centre. |
 | Delete Selected | `Del` | Delete the item selected in the lines list. |
 | 🏠 Go to Home | `H` | Return to the view saved with 📌 Set Home. |
 | Bin grid | `G` | Show or hide the bin grid. |

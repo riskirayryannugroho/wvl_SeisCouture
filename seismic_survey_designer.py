@@ -74,7 +74,8 @@ TAB_FILE, TAB_DISPLAY, TAB_DESIGN, TAB_TOOLS, TAB_HELP = range(5)
 SEC_ADD, SEC_GRID, SEC_SNAP, SEC_INFILL, SEC_DELETE = range(5)
 MODE_SECTION = {'delete_point': SEC_DELETE, 'delete_line': SEC_DELETE,
                 'delete_rect': SEC_DELETE, 'delete_poly': SEC_DELETE,
-                'grid_area': SEC_GRID, 'move_grid': SEC_GRID}     # others: SEC_ADD
+                'grid_area': SEC_GRID, 'move_grid': SEC_GRID,
+                'rotate_grid': SEC_GRID}      # others: SEC_ADD
 RECT_MODES = ('delete_rect', 'grid_area')     # modes that drag a rectangle
 NAV_MODES = ('pan', 'zoom_box')     # modes that move the view, not the survey
 
@@ -760,6 +761,13 @@ def infill_points_on_line(rec_xyz: np.ndarray, spacing: float, mode: str = 'betw
     return np.column_stack([np.interp(at, stations, rec[:, k]) for k in range(3)])
 
 
+def rotate_clockwise(xy: np.ndarray, degrees: float, centre) -> np.ndarray:
+    """Turn (N, 2) points about *centre*; clockwise, like a compass direction."""
+    a = np.radians(degrees)
+    turn = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    return (np.asarray(xy, dtype=np.float64) - centre) @ turn + centre
+
+
 def grid_station_estimate(p: dict) -> float:
     """Approximate number of stations grid_lines() would return."""
     return (p['length'] / p['rec_spacing'] + 1) * (p['width'] / p['rec_line_spacing'] + 1) \
@@ -844,6 +852,7 @@ class MapCanvas(FigureCanvasQTAgg):
         'delete_rect'    - drag a rectangle; points inside are removed
         'grid_area'      - drag a rectangle; it becomes the area of the 3D grid
         'move_grid'      - drag a 3D grid to another place
+        'rotate_grid'    - drag around the centre of a 3D grid to turn it
         'delete_poly'    - click polygon vertices, right-click / double-click to close
     """
 
@@ -855,8 +864,10 @@ class MapCanvas(FigureCanvasQTAgg):
     point_delete_requested = pyqtSignal(float, float)  # left-click in delete_point mode
     line_delete_requested  = pyqtSignal(float, float)  # left-click in delete_line mode
     area_selected          = pyqtSignal(object)        # [(x, y), ...] rectangle / polygon
-    move_started           = pyqtSignal(float, float)  # press in move_grid mode
+    move_started           = pyqtSignal(float, float)  # press in move / rotate_grid mode
     move_finished          = pyqtSignal(float, float)  # dx, dy of the drag
+    rotating               = pyqtSignal(float)         # degrees clockwise, while dragging
+    rotate_finished        = pyqtSignal(float)         # degrees clockwise
 
     def __init__(self, parent=None):
         self.fig = Figure(figsize=(14, 14), dpi=100)
@@ -884,9 +895,11 @@ class MapCanvas(FigureCanvasQTAgg):
         self._rect_start = None
         self._rect_patch = None
 
-        # move_grid drag state
+        # move_grid / rotate_grid drag state
         self._move_from = None       # (x, y) of the press
         self._move_delta = (0.0, 0.0)
+        self._turn_centre = None     # set while rotating, None while moving
+        self._turn_deg = 0.0
         self._move_pts = None        # stations being moved (thinned out)
         self._move_ghost = None
 
@@ -987,7 +1000,7 @@ class MapCanvas(FigureCanvasQTAgg):
                 self._rect_start = (x, y)
                 return
 
-            if self.mode == 'move_grid':
+            if self.mode in ('move_grid', 'rotate_grid'):
                 self.move_started.emit(x, y)      # answered by begin_move()
                 return
 
@@ -1013,10 +1026,14 @@ class MapCanvas(FigureCanvasQTAgg):
                     self._finish_temp()
 
     def _on_mouse_release(self, event):
-        if self.mode == 'move_grid' and self._move_from is not None:
+        if self._move_from is not None:
             dx, dy = self._move_delta
+            turning, degrees = self._turn_centre is not None, self._turn_deg
             self._clear_move_drag()
-            if dx or dy:
+            if turning:
+                if degrees:
+                    self.rotate_finished.emit(degrees)
+            elif dx or dy:
                 self.move_finished.emit(dx, dy)
             return
         if self.mode not in RECT_MODES or self._rect_start is None:
@@ -1027,15 +1044,26 @@ class MapCanvas(FigureCanvasQTAgg):
         if x0 != x1 and y0 != y1:
             self.area_selected.emit([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
 
-    def begin_move(self, x: float, y: float, pts: np.ndarray):
-        """Start dragging *pts*; they follow the mouse until it is released."""
+    def begin_move(self, x: float, y: float, pts: np.ndarray, turn_centre=None):
+        """Start dragging *pts*; they follow the mouse until it is released.
+        With a *turn_centre* they turn about it instead."""
+        self._turn_centre = turn_centre
+        self._turn_deg = 0.0
         self._move_from = (x, y)
         self._move_delta = (0.0, 0.0)
         self._move_pts = pts[::max(1, len(pts) // 3000)]
 
     def _drag_move(self, x: float, y: float):
-        self._move_delta = (x - self._move_from[0], y - self._move_from[1])
-        at = self._move_pts + self._move_delta
+        if self._turn_centre is None:
+            self._move_delta = (x - self._move_from[0], y - self._move_from[1])
+            at = self._move_pts + self._move_delta
+        else:
+            cx, cy = self._turn_centre
+            bearing = [np.degrees(np.arctan2(px - cx, py - cy))
+                       for px, py in (self._move_from, (x, y))]
+            self._turn_deg = round(float((bearing[1] - bearing[0] + 180) % 360 - 180), 1)
+            at = rotate_clockwise(self._move_pts, self._turn_deg, self._turn_centre)
+            self.rotating.emit(self._turn_deg)
         if self._move_ghost is None:
             self._move_ghost = self.ax.scatter(at[:, 0], at[:, 1], s=6, c='magenta', zorder=23)
         else:
@@ -1043,7 +1071,7 @@ class MapCanvas(FigureCanvasQTAgg):
         self.draw_idle()
 
     def _clear_move_drag(self):
-        self._move_from = self._move_pts = None
+        self._move_from = self._move_pts = self._turn_centre = None
         if self._move_ghost is not None:
             try:
                 self._move_ghost.remove()
@@ -1067,7 +1095,7 @@ class MapCanvas(FigureCanvasQTAgg):
             self.mouse_moved.emit(event.xdata, event.ydata)
             if self.mode in ('delete_point', 'delete_line'):
                 self._update_hover_marker(event.xdata, event.ydata)
-            elif self.mode == 'move_grid' and self._move_from is not None:
+            elif self._move_from is not None:
                 self._drag_move(event.xdata, event.ydata)
             elif self.mode in RECT_MODES and self._rect_start is not None:
                 x0, y0 = self._rect_start
@@ -1716,8 +1744,11 @@ class SeismicSurveyDesigner(QMainWindow):
         # Survey Design: 3D grid
         self._act_grid_area = make("⬚ Draw area on map", "",
                                    "Drag a box on the map; the grid fills it", mode=True)
-        self._act_move_grid = make("✥ Drag grid on map", "M",
+        self._act_move_grid = make("✥ Drag to move", "M",
                                    "Grab a grid (or its preview) on the map and drag it", mode=True)
+        self._act_rotate_grid = make("↻ Drag to rotate", "T",
+                                     "Grab a grid (or its preview) on the map and drag it "
+                                     "around its centre", mode=True)
 
         # Survey Design: delete
         self._act_del_pt = make("✕ One point", "D", "Click a point to delete it", mode=True)
@@ -2080,9 +2111,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_create_grid = QPushButton("Create Grid")
         lay.addWidget(self._btn_create_grid)
 
-        mg = QGroupBox("Move Grid")
+        mg = QGroupBox("Move or Rotate Grid")
         ml = QGridLayout(mg)
-        ml.addWidget(self._tool_button(self._act_move_grid), 0, 0, 1, 3)
+        tr = QHBoxLayout()
+        tr.addWidget(self._tool_button(self._act_move_grid))
+        tr.addWidget(self._tool_button(self._act_rotate_grid))
+        ml.addLayout(tr, 0, 0, 1, 3)
         self._grid_dx = spin(0.0, -999999.0, 999999.0, "Metres east (negative = west)", arrows=False)
         self._grid_dy = spin(0.0, -999999.0, 999999.0, "Metres north (negative = south)", arrows=False)
         self._grid_dx.setPrefix("E "); self._grid_dy.setPrefix("N ")
@@ -2090,6 +2124,13 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_move_grid.setToolTip("Move the newest grid by an exact distance")
         ml.addWidget(self._grid_dx, 1, 0); ml.addWidget(self._grid_dy, 1, 1)
         ml.addWidget(self._btn_move_grid, 1, 2)
+        ml.addWidget(QLabel("Clockwise:"), 2, 0)
+        self._grid_turn = spin(0.0, -360.0, 360.0,
+                               "Degrees clockwise (negative = counter-clockwise)", arrows=False)
+        self._btn_rotate_grid = QPushButton("Rotate by (°)")
+        self._btn_rotate_grid.setToolTip("Rotate the newest grid about its centre")
+        ml.addWidget(self._grid_turn, 2, 1)
+        ml.addWidget(self._btn_rotate_grid, 2, 2)
         lay.addWidget(mg)
 
         # Settings that make up a grid: name -> widget (the slant is separate)
@@ -2505,6 +2546,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_rec_pt.triggered.connect(   lambda: self.on_mode_changed('receiver_point'))
         self._act_grid_area.triggered.connect(lambda: self.on_mode_changed('grid_area'))
         self._act_move_grid.triggered.connect(lambda: self.on_mode_changed('move_grid'))
+        self._act_rotate_grid.triggered.connect(lambda: self.on_mode_changed('rotate_grid'))
         self._act_del_pt.triggered.connect(   lambda: self.on_mode_changed('delete_point'))
         self._act_del_line.triggered.connect( lambda: self.on_mode_changed('delete_line'))
         self._act_del_rect.triggered.connect( lambda: self.on_mode_changed('delete_rect'))
@@ -2524,6 +2566,9 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas.area_selected.connect(         self.on_area_selected)
         self.canvas.move_started.connect(          self.on_grid_grabbed)
         self.canvas.move_finished.connect(         self.on_grid_dragged)
+        self.canvas.rotating.connect(
+            lambda deg: self._status_lbl.setText(f"Rotating {deg:+.1f}°  (+ = clockwise)"))
+        self.canvas.rotate_finished.connect(       self.on_grid_turned)
 
         # Survey Design: infill and delete
         for rb in [self._rad_del_src, self._rad_del_rec, self._rad_del_both]:
@@ -2540,6 +2585,7 @@ class SeismicSurveyDesigner(QMainWindow):
             spin.valueChanged.connect(lambda *_: self._update_preview())
         self._btn_create_grid.clicked.connect(self.on_create_grid)
         self._btn_move_grid.clicked.connect(self.on_move_grid_by)
+        self._btn_rotate_grid.clicked.connect(self.on_rotate_grid_by)
 
         # File tab
         self._btn_save_session.clicked.connect(self.on_save_session)
@@ -2618,6 +2664,7 @@ class SeismicSurveyDesigner(QMainWindow):
         'receiver_point': 'Add Receiver Point  (each click places one point)',
         'grid_area':      'Grid Area  (drag a box; the grid fills it)',
         'move_grid':      'Move Grid  (grab a grid and drag it)',
+        'rotate_grid':    'Rotate Grid  (grab a grid and drag it around its centre)',
         'delete_point':   'Delete Point  (click any point to remove it)',
         'delete_line':    'Delete Line  (click a line to remove the whole line)',
         'delete_rect':    'Delete by Rectangle  (drag a box around points)',
@@ -3035,14 +3082,17 @@ class SeismicSurveyDesigner(QMainWindow):
         self._grid_slant.setVisible(custom)
         ids = self._grid_ids()
         self._btn_move_grid.setEnabled(bool(ids))
+        self._btn_rotate_grid.setEnabled(bool(ids))
 
         p = self._grid_settings()
+        turned = ("<br><span style='color:#b35900'>Fold map bins always run north-south, so "
+                  "they will not line up with this direction</span>" if p['azimuth'] % 90 else "")
         self._btn_create_grid.setEnabled(False)
         if self._grid_made is not None and self._grid_made[0] == p and self._grid_made[1] in ids:
             self.canvas.set_preview()
-            self._grid_info.setText(f"<b>Grid {self._grid_made[1]} is created.</b> You can move it "
-                                    "below. Change a setting to plan another grid, or Undo to "
-                                    "remove this one.")
+            self._grid_info.setText(f"<b>Grid {self._grid_made[1]} is created.</b> You can move or "
+                                    "rotate it below. Change a setting to plan another grid."
+                                    + turned)
             return
         if grid_station_estimate(p) > MAX_GRID_STATIONS:
             self.canvas.set_preview()
@@ -3069,7 +3119,7 @@ class SeismicSurveyDesigner(QMainWindow):
         if not grid_midpoints_centred(p):
             text += ("<br><span style='color:#b35900'>With these spacings, midpoints are not "
                      "all centred in their bins</span>")
-        self._grid_info.setText(text)
+        self._grid_info.setText(text + turned)
 
     def on_create_grid(self):
         p = self._grid_settings()
@@ -3107,7 +3157,7 @@ class SeismicSurveyDesigner(QMainWindow):
         return pd.concat(dfs)[['x', 'y']].to_numpy(dtype=np.float64)
 
     def on_grid_grabbed(self, x: float, y: float):
-        """Mouse pressed in Move mode: take the nearest grid, or the preview."""
+        """Mouse pressed in Move or Rotate mode: take the nearest grid, or the preview."""
         candidates = []
         shown = [q[:, :2] for q in (self.canvas._preview_pts, self.canvas._preview_rec)
                  if q is not None and len(q)]
@@ -3116,13 +3166,43 @@ class SeismicSurveyDesigner(QMainWindow):
         candidates += [(g, self._grid_points(g)) for g in self._grid_ids()]
         candidates = [(g, q) for g, q in candidates if len(q)]
         if not candidates:
-            self._status_lbl.setText("There is no grid to move yet")
+            self._status_lbl.setText("There is no grid yet")
             return
         self._moving_grid, pts = min(
             candidates, key=lambda c: np.hypot(c[1][:, 0] - x, c[1][:, 1] - y).min())
-        self.canvas.begin_move(x, y, pts)
+        turning = self.canvas.mode == 'rotate_grid'
+        self.canvas.begin_move(x, y, pts, self._grid_centre(self._moving_grid) if turning else None)
         what = f"grid {self._moving_grid}" if self._moving_grid else "the preview"
-        self._status_lbl.setText(f"Moving {what}: release the mouse to place it")
+        self._status_lbl.setText(f"{'Rotating' if turning else 'Moving'} {what}: "
+                                 "release the mouse to place it")
+
+    def _grid_centre(self, grid_id: int) -> np.ndarray:
+        """Centre of a grid, or of the preview for id 0. Uses the ends of the
+        receiver lines, which deleted stations and infill do not affect."""
+        if not grid_id:
+            return np.array([self._grid_cx.value(), self._grid_cy.value()])
+        ends = [xy for l in self.data.receiver_lines if l.grid_id == grid_id for xy in l.vertices]
+        return np.mean(ends if ends else self._grid_points(grid_id), axis=0)
+
+    def on_grid_turned(self, degrees: float):
+        if self._moving_grid:
+            self._rotate_grid(self._moving_grid, degrees)
+        else:
+            self._put_grid_values({'azimuth': (self._grid_az.value() + degrees) % 360})
+            self._update_preview()
+            self._status_lbl.setText(f"Preview rotated {degrees:+.1f}° (+ = clockwise)")
+
+    def on_rotate_grid_by(self):
+        degrees, ids = self._grid_turn.value(), self._grid_ids()
+        if ids and degrees % 360:
+            self._rotate_grid(ids[-1], degrees)
+
+    def _rotate_grid(self, grid_id: int, degrees: float):
+        centre = self._grid_centre(grid_id)
+        self._transform_grid(
+            grid_id, lambda xy: rotate_clockwise(xy, degrees, centre),
+            lambda p: {'azimuth': (p['azimuth'] + degrees) % 360},
+            f"Grid {grid_id} rotated {degrees:+.1f}° (+ = clockwise)")
 
     def on_grid_dragged(self, dx: float, dy: float):
         if self._moving_grid:
@@ -3140,21 +3220,25 @@ class SeismicSurveyDesigner(QMainWindow):
             self._move_grid(ids[-1], dx, dy)
 
     def _move_grid(self, grid_id: int, dx: float, dy: float):
-        """Shift every line of a grid, including infill made on its receiver lines."""
+        self._transform_grid(
+            grid_id, lambda xy: np.asarray(xy, dtype=np.float64) + (dx, dy),
+            lambda p: {'centre_x': p['centre_x'] + dx, 'centre_y': p['centre_y'] + dy},
+            f"Grid {grid_id} moved {dx:.1f} m east, {dy:.1f} m north")
+
+    def _transform_grid(self, grid_id: int, transform, new_settings, msg: str):
+        """Apply *transform* to every line of a grid, including infill made on its
+        receiver lines. *new_settings* gives the grid settings that change with it."""
         for l in self.data.source_lines + self.data.receiver_lines:
             if l.grid_id == grid_id:
-                l.points_df = l.points_df.assign(x=l.points_df['x'] + dx, y=l.points_df['y'] + dy)
-                l.vertices = [(x + dx, y + dy) for x, y in l.vertices]
-        if self._grid_made is not None and self._grid_made[1] == grid_id:
-            # Keep the settings in step, so the next preview starts from the new place
-            unchanged = self._grid_made[0] == self._grid_settings()
-            made = dict(self._grid_made[0])
-            if unchanged:
-                self._put_grid_values({'centre_x': made['centre_x'] + dx,
-                                       'centre_y': made['centre_y'] + dy})
-                made = self._grid_settings()
-            self._grid_made = (made, grid_id)
-        self._after_edit(f"Grid {grid_id} moved {dx:.1f} m east, {dy:.1f} m north")
+                xy = transform(l.points_df[['x', 'y']].to_numpy(dtype=np.float64))
+                l.points_df = l.points_df.assign(x=xy[:, 0], y=xy[:, 1])
+                l.vertices = [tuple(v) for v in transform(l.vertices).tolist()]
+        if (self._grid_made is not None and self._grid_made[1] == grid_id
+                and self._grid_made[0] == self._grid_settings()):
+            # Keep the settings in step, so the next preview starts from here
+            self._put_grid_values(new_settings(self._grid_made[0]))
+            self._grid_made = (self._grid_settings(), grid_id)
+        self._after_edit(msg)
 
     # ----------------------------------------------------------
     # SOURCE INFILL
@@ -3311,11 +3395,17 @@ class SeismicSurveyDesigner(QMainWindow):
         snap = {k: getattr(self.data, k) for k in self._SURVEY_TABLES}
         snap.update({k: [copy.copy(l) for l in getattr(self.data, k)]
                      for k in self._SURVEY_LINES})
+        snap['grid_made'] = self._grid_made
         snap['csv_labels'] = [(lbl.text(), lbl.styleSheet())
                               for lbl in (self._src_csv_lbl, self._rec_csv_lbl)]
         return snap
 
     def _restore_snapshot(self, snap: dict):
+        made, before = self._grid_made, snap['grid_made']
+        if made and before and made[1] == before[1] and made[0] == self._grid_settings():
+            # The grid goes back to where it was; let its settings follow
+            self._put_grid_values({k: before[0][k] for k in self._grid_spins})
+        self._grid_made = before
         for k in self._SURVEY_TABLES:
             setattr(self.data, k, snap[k])
         for k in self._SURVEY_LINES:
