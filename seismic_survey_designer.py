@@ -52,7 +52,7 @@ from PyQt5.QtGui import QColor, QFont
 # CONSTANTS
 # ============================================================
 
-DEFAULT_EPSG = 326254          # JGD2011 TM2 (Kuju project)
+DEFAULT_EPSG = 32654           # WGS 84 / UTM zone 54N
 DEFAULT_SRC_INTERVAL = 50  # meters
 DEFAULT_REC_INTERVAL = 25  # meters
 DEFAULT_SNAP_DIST = 25     # meters
