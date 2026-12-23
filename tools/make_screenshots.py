@@ -20,7 +20,7 @@ EX = os.path.join(ROOT, 'examples')
 OUT = os.path.join(ROOT, 'docs', 'screenshots')
 sys.path.insert(0, ROOT)
 
-import seismic_survey_designer as ssd                      # noqa: E402
+import wvl_SeisCouture as ssd                              # noqa: E402
 from PyQt5.QtWidgets import QApplication, QFileDialog      # noqa: E402
 
 _next_path = []

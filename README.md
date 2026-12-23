@@ -117,10 +117,10 @@ pip install .
 ## Running
 
 ```bash
-uv run seismic-survey-designer
+uv run wvl_SeisCouture
 ```
 
-Or run the script directly with `uv run python seismic_survey_designer.py`. If you have activated `.venv`, the command is just `seismic-survey-designer`.
+Or run the script directly with `uv run python wvl_SeisCouture.py`. If you have activated `.venv`, the command is just `wvl_SeisCouture`.
 
 ### Updating
 
@@ -250,7 +250,7 @@ The geometry and fold functions don't depend on the GUI and can be imported:
 
 ```python
 import numpy as np
-from seismic_survey_designer import (
+from wvl_SeisCouture import (
     interpolate_points_along_line, calculate_fold_map,
     calculate_offset_fold_maps, export_fold_to_csv,
 )
@@ -291,8 +291,8 @@ The cost scales with *sources × receivers*. Use a larger bin size while iterati
 
 ```
 wvl_SeisCouture/
-├── seismic_survey_designer.py   # the application (single module)
-├── pyproject.toml               # dependencies + the seismic-survey-designer command
+├── wvl_SeisCouture.py           # the application (single module)
+├── pyproject.toml               # dependencies + the wvl_SeisCouture command
 ├── uv.lock                      # exact, cross-platform dependency versions (commit it)
 ├── .python-version              # Python version uv uses (3.12)
 ├── examples/                    # synthetic demo data (EPSG:32654)

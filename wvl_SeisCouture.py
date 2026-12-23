@@ -8,7 +8,7 @@ Requirements:
     pip install PyQt5 matplotlib numpy pandas geopandas rasterio shapely scipy pyproj
 
 Run:
-    python seismic_survey_designer.py
+    python wvl_SeisCouture.py
 """
 
 import copy
