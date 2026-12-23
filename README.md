@@ -95,8 +95,8 @@ Then open a new terminal so `uv` is on your PATH.
 ### 2. Clone and install
 
 ```bash
-git clone https://github.com/<your-account>/seismic-survey-designer.git
-cd seismic-survey-designer
+git clone https://github.com/<your-account>/wvl_SeisCouture.git
+cd wvl_SeisCouture
 uv sync
 ```
 
@@ -290,7 +290,7 @@ The cost scales with *sources × receivers*. Use a larger bin size while iterati
 ## Repository layout
 
 ```
-seismic-survey-designer/
+wvl_SeisCouture/
 ├── seismic_survey_designer.py   # the application (single module)
 ├── pyproject.toml               # dependencies + the seismic-survey-designer command
 ├── uv.lock                      # exact, cross-platform dependency versions (commit it)
