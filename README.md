@@ -1,4 +1,4 @@
-# Seismic Survey Designer
+# wvl_SeisCouture
 
 An interactive desktop tool for planning land seismic surveys. Load a GeoTIFF basemap and road/track shapefiles, digitize source and receiver lines (optionally snapped to roads), and compute CMP fold maps (full, near, mid and far offset) to check coverage before going to the field. Export station lists as CSV for the field crew or for downstream optimization.
 

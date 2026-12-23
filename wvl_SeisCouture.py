@@ -1,5 +1,5 @@
 """
-Seismic Survey Designer
+wvl_SeisCouture - seismic survey designer
 =======================
 Interactive tool for seismic survey design with GIS overlay,
 digitizing, fold map calculation, and CSV export.
@@ -1717,7 +1717,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._reset_history()
         self._update_fold_state()
         self._update_preview()
-        self.setWindowTitle("Seismic Survey Designer")
+        self.setWindowTitle("wvl_SeisCouture")
         self.resize(1500, 950)
 
     # ----------------------------------------------------------
