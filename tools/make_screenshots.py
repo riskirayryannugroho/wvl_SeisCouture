@@ -20,7 +20,7 @@ EX = os.path.join(ROOT, 'examples')
 OUT = os.path.join(ROOT, 'docs', 'screenshots')
 sys.path.insert(0, ROOT)
 
-import seismic_survey_designer as ssd                      # noqa: E402
+import wvl_SeisCouture as ssd                              # noqa: E402
 from PyQt5.QtWidgets import QApplication, QFileDialog      # noqa: E402
 
 _next_path = []
@@ -58,6 +58,9 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
+    font = app.font()
+    font.setPointSize(9)       # usual desktop default; the offscreen platform uses 12
+    app.setFont(font)
     win = ssd.SeismicSurveyDesigner()
     win.resize(1500, 900)
     win.show()
@@ -85,23 +88,22 @@ def main():
     win.canvas.temp_vertices = rough_trace(roads.geometry['Ridge Road'], n=8, seed=5)[:4]
     win.canvas._clear_temp_drawing()
     win.canvas.redraw_all(win.data)
-    win._sidebar.setCurrentIndex(1)
     shot(app, win, '01_digitize.png')
     win.on_cancel_line()
     win._act_pan.trigger()
 
     # Fold
-    win._sidebar.setCurrentIndex(3)
+    win._open_section(ssd.TAB_TOOLS)
     win.on_calculate_fold()
     win._vmax_spin.setValue(int(np.percentile(win.data.fold_full[win.data.fold_full > 0], 98)))
     shot(app, win, '02_fold_full.png')
 
-    win._fold_tabs.setCurrentIndex(3)
+    win._fold_type_combo.setCurrentIndex(3)
     shot(app, win, '03_fold_far_offset.png')
 
     # Statistics, zoomed in on a line crossing with the bin grid shown
-    win._fold_tabs.setCurrentIndex(0)
-    win._sidebar.setCurrentIndex(4)
+    win._fold_type_combo.setCurrentIndex(0)
+    win._tools_box.setCurrentIndex(3)
     win.on_bin_grid_toggled(True)
     ax = win.canvas.ax
     cx, cy = roads.geometry['West Track'].intersection(roads.geometry['Ridge Road']).coords[0]
@@ -110,26 +112,48 @@ def main():
     win.canvas.redraw_all(win.data)
     shot(app, win, '04_statistics_bingrid.png')
 
-    # Edit tab: infill sources between receivers on CSV line 1 (factor 2),
+    # Display tab: other symbols, sizes and fold colours, grid over the fold map
+    win._open_section(ssd.TAB_DISPLAY)
+    win._src_marker.setCurrentIndex(win._src_marker.findData('o'))
+    win._src_size.setValue(8)
+    win._rec_marker.setCurrentIndex(win._rec_marker.findData('v'))
+    win._rec_size.setValue(6)
+    win._fold_cmap_combo.setCurrentIndex(win._fold_cmap_combo.findData(ssd.CUSTOM_CMAP))
+    shot(app, win, '06_display.png')
+    win._on_reset_style()
+
+    # Survey Design tab: infill sources between receivers on CSV line 1 (every 50 m),
     # with a receiver delete polygon in progress
     win.on_bin_grid_toggled(False)
     win._set_fold_visible(False)
-    win._sidebar.setCurrentIndex(2)
     win._infill_line_combo.setCurrentIndex(1)
-    win._infill_factor.setValue(2)
+    win._infill_spacing.setValue(50)
     win._rad_infill_between.setChecked(True)
-    win.on_create_infill()
-    win._rad_del_rec.setChecked(True)
-    win._act_del_poly.trigger()
     ex, ey = roads.geometry['East Track'].intersection(roads.geometry['Ridge Road']).coords[0]
     ax.set_xlim(ex - 1300, ex + 500)
     ax.set_ylim(ey - 700, ey + 700)
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_INFILL)
+    win.canvas.redraw_all(win.data)
+    shot(app, win, '07_infill_preview.png')
+    win.on_create_infill()
+    win._rad_del_rec.setChecked(True)
+    win._act_del_poly.trigger()          # also opens Survey Design > Delete
     win.canvas.temp_vertices = [(ex - 1150, ey - 250), (ex - 700, ey - 420),
                                 (ex - 380, ey - 120), (ex - 650, ey + 230),
                                 (ex - 1100, ey + 150)]
     win.canvas.redraw_all(win.data)
     shot(app, win, '05_edit_infill_delete.png')
 
+    win.close()
+
+    # New project: preview of a slanted 3D grid over the basemap
+    win = ssd.SeismicSurveyDesigner()
+    win.resize(1500, 900)
+    win.show()
+    open_with(win.on_load_geotiff, os.path.join(EX, 'example_basemap.tif'))
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_GRID)
+    win._grid_layout_combo.setCurrentIndex(2)       # 26.6 degrees
+    shot(app, win, '08_grid_slant.png')
     win.close()
 
 

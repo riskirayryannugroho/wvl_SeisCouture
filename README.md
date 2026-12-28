@@ -1,4 +1,4 @@
-# Seismic Survey Designer
+# wvl_SeisCouture
 
 An interactive desktop tool for planning land seismic surveys. Load a GeoTIFF basemap and road/track shapefiles, digitize source and receiver lines (optionally snapped to roads), and compute CMP fold maps (full, near, mid and far offset) to check coverage before going to the field. Export station lists as CSV for the field crew or for downstream optimization.
 
@@ -19,25 +19,44 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Source and receiver lines** with any number of vertices. Points are generated at an exact interval measured *along* the line (defaults: 50 m sources, 25 m receivers).
 - **Snap to road/track.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
 - **Smoothing** of free-hand lines (Chaikin) when snapping is off.
-- **Single arbitrary source/receiver points**, point deletion, undo of the last vertex, and deletion of the last line or of a selected line.
+- **Single arbitrary source/receiver points**, point deletion, and deletion of a selected line.
+- **Undo / redo** of every survey change (drawing, 3D grids, infill, deletes, CSV imports), up to 50 steps. While drawing, undo takes back the last vertex.
 - Automatic SP numbering: source line *n* starts at `1000·n + 1`, receiver line *n* at `5000 + 1000·(n−1) + 1`, and arbitrary points at 9001 (sources) or 19001 (receivers). Line ids are never reused after a line is deleted.
+
+**3D grids**
+- **Orthogonal** or **slant** layouts (18.4°, 26.6°, 45° or any angle), with their own line and station spacings.
+- Draw the area on the map or type its size, centre and direction. A live preview shows the grid and its station counts before you create it.
+- **Move or rotate a grid later** by dragging it on the map, or by an exact distance or angle. Infill sources made on its receiver lines follow.
+- Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins.
+
+![Create 3D grid: preview of a slanted grid over the basemap](docs/screenshots/08_grid_slant.png)
 
 **Editing**
 - **Delete target toggle** (Sources / Receivers / Both). It applies to every delete tool, so you can clear receivers in an area without touching the sources on top of them.
 - **Delete a whole line** by clicking it on the map. The line under the cursor is highlighted. This works for digitized lines and for CSV-loaded lines (grouped by their `Line` column).
 - **Delete by rectangle** (drag a box) or **by polygon** (click vertices, then right-click to close). You confirm before anything is removed.
 - **Source infill on receiver lines**: generates a source line along one receiver line, or along all of them at once.
-  - **Factor 1** puts a source at every receiver interval; **factor 2** at every second interval (double the receiver interval).
-  - **In between** places sources midway between receivers; **Same** places them on the receiver positions.
-  - In *In between* mode, no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
+  - Set the **source spacing in metres**. It can be wider or closer than the receiver spacing.
+  - **In between receivers** starts midway between two receivers; **On receivers** starts on the first receiver. A whole multiple of the receiver spacing keeps that position along the whole line.
+  - A **live preview** shows the planned sources as hollow symbols, with their number, before you create them.
+  - Positions within 1 m of an existing source are skipped, so repeating an infill never makes duplicates.
+  - Missing receivers are bridged at the same spacing, but no source is placed across a gap of more than 3× the normal receiver spacing (line breaks).
 
-![Edit tab: infill sources between receivers at factor 2, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
+![Infill section: preview of 86 new sources every 50 m along one receiver line](docs/screenshots/07_infill_preview.png)
+
+![Survey Design tab: infill sources every 50 m between receivers, with a receiver delete polygon being drawn](docs/screenshots/05_edit_infill_delete.png)
 
 **Fold analysis**
+- **Bins follow the 3D grid**: after rotating a grid, recalculate and the bins take the direction of the newest grid. You can also type the direction, for example for a rotated survey imported from CSV.
+- An **out-of-date warning** on the map after any change to the survey or bin settings. Click it to recalculate.
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
 - **Offset classes (near / mid / far)**: either automatic (33rd/66th percentile of all offsets) or manual thresholds. Offset is the full source–receiver distance.
-- An adjustable colour scale and a CMP **bin grid** overlay.
-- **Fold map I/O**: export any fold map to CSV, load two fold maps (A and B), and **stack** them onto a union grid. This is useful for combining two survey phases.
+- A choice of colour maps (or your own three colours), adjustable scale and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
+- **Fold map files**: export any fold map to CSV, and load two fold maps (A and B) to view them. 🚧 **Stacking A + B is under maintenance** and switched off for now.
+
+**Shot template / swath** 🚧 *under maintenance*
+- Planned: choose which receivers are live for each shot (receiver lines × receivers per line) and roll that template across the survey. The section is visible, but its settings are switched off.
+- Until then, the fold map counts **every receiver as live for every shot**, so it can be much higher than the fold of a real template survey.
 
 **Data in and out**
 - Import existing source/receiver stations from CSV.
@@ -49,7 +68,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 |---|---|
 | ![Full-offset fold map](docs/screenshots/02_fold_full.png) | ![Far-offset fold map](docs/screenshots/03_fold_far_offset.png) |
 
-![Statistics panel and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
+![Statistics in the Tools tab and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
 
 ---
 
@@ -76,8 +95,8 @@ Then open a new terminal so `uv` is on your PATH.
 ### 2. Clone and install
 
 ```bash
-git clone https://github.com/<your-account>/seismic-survey-designer.git
-cd seismic-survey-designer
+git clone https://github.com/<your-account>/wvl_SeisCouture.git
+cd wvl_SeisCouture
 uv sync
 ```
 
@@ -98,10 +117,10 @@ pip install .
 ## Running
 
 ```bash
-uv run seismic-survey-designer
+uv run wvl_SeisCouture
 ```
 
-Or run the script directly with `uv run python seismic_survey_designer.py`. If you have activated `.venv`, the command is just `seismic-survey-designer`.
+Or run the script directly with `uv run python wvl_SeisCouture.py`. If you have activated `.venv`, the command is just `wvl_SeisCouture`.
 
 ### Updating
 
@@ -118,53 +137,63 @@ Maintainers can bump dependency versions with `uv lock --upgrade`, test, and the
 
 The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (EPSG:32654): a 4 × 3 km hillshade basemap, five roads, 507 receivers and 130 sources.
 
-1. **Files tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
-2. **Files tab → Load Shapefile** → `examples/example_roads.shp`.
-3. In **Snap layer**, pick `example_roads.shp` and click **Set as Snap Layer**.
-4. **Files tab → Load Receiver CSV** → `examples/example_receivers.csv`.
-5. Go to the **Digitize** tab and tick **Enable Snap to Road / Track**.
-6. Press **S** (or click **✦ +SrcLine**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
-7. Go to the **Fold** tab and click **Calculate Fold Map**. Use the *Full / Near / Mid / Far Offset* tabs to switch views.
-8. **Statistics tab → Export Sources CSV / Export Receivers CSV** to save the design.
+1. **File tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
+2. **File tab → Load Shapefile** → `examples/example_roads.shp`.
+3. **Survey Design tab → Snap to road**: pick `example_roads.shp` as the **Snap layer** and tick **Snap new lines and points**.
+4. **File tab → Load Receiver CSV** → `examples/example_receivers.csv`.
+5. Press **S** (or click **Survey Design → ✦ Source line**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
+6. **Tools tab → Calculate Fold Map**. Use the *Show offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
+7. **File tab → Export → Sources / Receivers** to save the design.
 
-To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 6. Alternatively, go to the **Edit** tab and click **Create Infill Sources** to put sources along the receiver lines.
+To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 5. Alternatively, go to **Survey Design → Infill sources** and click **Create Infill Sources** to put sources along the receiver lines.
 
 ---
 
 ## How to use
 
-The window has a toolbar (digitize and delete modes), a sidebar with six tabs, and the map. The status bar shows the cursor's map coordinates.
+The window has five general tabs along the top. The sidebar shows all the tools of the chosen tab. A small bar above the map holds the tools you need everywhere, and the status bar shows the cursor's map coordinates.
 
-### Toolbar and keyboard shortcuts
+### General tabs
 
-| Button | Key | Action |
+- **File**: save and load sessions; import and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); export sources, receivers and fold maps to CSV.
+- **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, scale maximum and opacity, and save a Home view. Symbols and colours are saved with the session.
+- **Survey Design**: has six sections, with the list of digitized lines and points below them (double-click an item to delete it).
+  - *Add sources and receivers*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing.
+  - *Create 3D grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre.
+  - *Shot template / swath*: 🚧 under maintenance.
+  - *Snap to road*: the on/off switch, the snap layer and the max snap distance (default 25 m).
+  - *Infill sources*: pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
+  - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
+- **Tools**: *Fold map* (bin size, bin direction, calculate, full/near/mid/far), *Offset classes* (auto or manual near/far thresholds), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
+- **Help**: empty for now.
+
+### Tools and keyboard shortcuts
+
+The shortcuts work from any tab. A drawing or delete shortcut also opens its section.
+
+| Tool | Key | Action |
 |---|---|---|
-| ✋ Pan | `P` | Pan/select mode. Use the matplotlib toolbar above the map for zoom-box and pan. |
-| ✦ +SrcLine | `S` | Digitize a source line: left-click vertices, then right-click or double-click to finish. |
-| ▲ +RecLine | `R` | Digitize a receiver line. |
-| ✦ +SrcPt | `Shift+S` | Each click places one arbitrary source point. |
-| ▲ +RecPt | `Shift+R` | Each click places one arbitrary receiver point. |
-| ✕ DelPt | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
-| ✂ DelLine | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
-| ⬚ DelRect | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
-| ⬠ DelPoly | `Shift+B` | Click polygon vertices, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
-| ↩ Undo Vertex | `Ctrl+Z` | Remove the last vertex of the line in progress. |
-| 🗑 Del Last Line | `Del` | Delete the most recently digitized line. |
-| ⛶ Fit All | `F` | Zoom to the extent of all data. |
-| 🔍- Step Out | `-` | Zoom out one step. |
-| 📌 Set Home / 🏠 Home | `H` | Save the current view, or return to it. |
-| ⊞ Bin Grid | `G` | Toggle the CMP bin grid overlay. |
+| ✋ Pan | `P` | Drag the map to move it. The mouse wheel zooms in every mode. |
+| 🔍 Zoom box | `Z` | Drag a box to zoom in. |
+| 🔍- Zoom out | `-` | Zoom out one step. |
+| ⛶ Fit all | `F` | Zoom to the extent of all data. |
+| ↩ Undo / ↪ Redo | `Ctrl+Z` / `Ctrl+Y` | Undo or redo the last survey change. While drawing, undo removes the last vertex. The fold map is not recalculated, but a warning shows when it is out of date. |
+| 💾 Save image | | Save the map as a picture. |
+| ✦ Source line | `S` | Left-click vertices, then right-click or double-click to finish. |
+| ▲ Receiver line | `R` | The same, for a receiver line. |
+| ✦ Single source | `Shift+S` | Each click places one source. |
+| ▲ Single receiver | `Shift+R` | Each click places one receiver. |
+| ✕ One point | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
+| ✂ Whole line | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
+| ⬚ In a box | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
+| ⬠ In a polygon | `Shift+B` | Click the corners, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
+| ✥ Drag to move | `M` | Grab a 3D grid, or its preview, and drag it. |
+| ↻ Drag to rotate | `T` | Grab a 3D grid, or its preview, and drag it around its centre. |
+| Delete Selected | `Del` | Delete the item selected in the lines list. |
+| 🏠 Go to Home | `H` | Return to the view saved with 📌 Set Home. |
+| Bin grid | `G` | Show or hide the bin grid. |
 
-### Sidebar tabs
-
-- **Files**: load and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); choose the snap layer; and toggle the display of each layer.
-- **Digitize**: set the source and receiver intervals, the snap on/off switch, the max snap distance (default 25 m) and smoothing. It also has *Finish* / *Cancel* for the line in progress and a list of digitized lines and points (double-click an item to delete it).
-- **Edit**: has two panels.
-  - *Delete Tools*: the delete target (Sources / Receivers / Both) and buttons for the four delete modes.
-  - *Source Infill on Receiver Line*: pick a receiver line (or all of them), the factor (1 = same interval as the receivers, 2 = double), and the mode (*In between* or *Same*), then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can delete it like any other line.
-- **Fold**: set the bin size and calculate the fold. Here you also set the offset classification (auto or manual near/far thresholds) and choose which fold map is displayed and its colour-scale max.
-- **Statistics**: shows the survey summary and holds the CSV export buttons.
-- **Fold Map I/O**: export the current fold map (full/near/mid/far) to CSV, load maps A and B, stack them, and choose which map to display.
+![Display tab: larger symbols, custom fold colours and the bin grid over the fold map](docs/screenshots/06_display.png)
 
 ### Snapping tips
 
@@ -205,7 +234,7 @@ x_center,y_center,fold
 480012.5,4730012.5,3
 ```
 
-Only non-zero bins are written. On load, the bin size is inferred from the spacing of the bin centres. Two maps can only be stacked if they have the same bin size.
+Only non-zero bins are written. On load, the bin size is inferred from the spacing of the bin centres. If the bins are turned, two more columns are written, `bin_direction` (degrees from north) and `bin_size`; the centres are always real map coordinates. Stacking is under maintenance; two maps can only be stacked if they have the same bin size and bin direction. Map B then moves to the nearest bin of map A, by at most half a bin each way.
 
 ### Session file (`.ssd`)
 
@@ -221,7 +250,7 @@ The geometry and fold functions don't depend on the GUI and can be imported:
 
 ```python
 import numpy as np
-from seismic_survey_designer import (
+from wvl_SeisCouture import (
     interpolate_points_along_line, calculate_fold_map,
     calculate_offset_fold_maps, export_fold_to_csv,
 )
@@ -251,7 +280,7 @@ The lock covers Windows x64, Linux x86-64 and macOS arm64. For another platform 
 This doesn't happen with the uv setup. If you run the app from a conda env instead, NumPy may be linked to MKL without a working Intel OpenMP runtime. You'll see `Windows fatal exception: code 0xc06d007f` under `python -X faulthandler`. Either run `conda install -c conda-forge intel-openmp`, or set `$env:MKL_THREADING_LAYER = "SEQUENTIAL"` before you launch.
 
 **A shapefile loaded before any GeoTIFF lands in the wrong place, or fails to load.**
-Shapefiles are reprojected to the EPSG code in the *Files* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
+Shapefiles are reprojected to the EPSG code in the *File* tab. Without a raster, set that field to your project CRS first (for example `32654` for UTM 54N).
 
 **Fold calculation is slow.**
 The cost scales with *sources × receivers*. Use a larger bin size while iterating on the layout.
@@ -261,9 +290,9 @@ The cost scales with *sources × receivers*. Use a larger bin size while iterati
 ## Repository layout
 
 ```
-seismic-survey-designer/
-├── seismic_survey_designer.py   # the application (single module)
-├── pyproject.toml               # dependencies + the seismic-survey-designer command
+wvl_SeisCouture/
+├── wvl_SeisCouture.py           # the application (single module)
+├── pyproject.toml               # dependencies + the wvl_SeisCouture command
 ├── uv.lock                      # exact, cross-platform dependency versions (commit it)
 ├── .python-version              # Python version uv uses (3.12)
 ├── examples/                    # synthetic demo data (EPSG:32654)
