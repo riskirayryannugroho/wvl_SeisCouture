@@ -93,7 +93,7 @@ def main():
     win._act_pan.trigger()
 
     # Fold
-    win._open_section(ssd.TAB_TOOLS)
+    win._open_section(ssd.TAB_FOLD)
     win.on_calculate_fold()
     win._vmax_spin.setValue(int(np.percentile(win.data.fold_full[win.data.fold_full > 0], 98)))
     shot(app, win, '02_fold_full.png')
@@ -103,7 +103,7 @@ def main():
 
     # Statistics, zoomed in on a line crossing with the bin grid shown
     win._fold_type_combo.setCurrentIndex(0)
-    win._tools_box.setCurrentIndex(3)
+    win._fold_box.setCurrentIndex(2)
     win.on_bin_grid_toggled(True)
     ax = win.canvas.ax
     cx, cy = roads.geometry['West Track'].intersection(roads.geometry['Ridge Road']).coords[0]
@@ -132,7 +132,7 @@ def main():
     ex, ey = roads.geometry['East Track'].intersection(roads.geometry['Ridge Road']).coords[0]
     ax.set_xlim(ex - 1300, ex + 500)
     ax.set_ylim(ey - 700, ey + 700)
-    win._open_section(ssd.TAB_DESIGN, ssd.SEC_INFILL)
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_ADD, ssd.SUB_INFILL)
     win.canvas.redraw_all(win.data)
     shot(app, win, '07_infill_preview.png')
     win.on_create_infill()
@@ -151,7 +151,7 @@ def main():
     win.resize(1500, 900)
     win.show()
     open_with(win.on_load_geotiff, os.path.join(EX, 'example_basemap.tif'))
-    win._open_section(ssd.TAB_DESIGN, ssd.SEC_GRID)
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_ADD, ssd.SUB_GRID)
     win._grid_layout_combo.setCurrentIndex(2)       # 26.6 degrees
     shot(app, win, '08_grid_slant.png')
     win.close()

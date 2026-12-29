@@ -17,7 +17,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 
 **Digitizing**
 - **Source and receiver lines** with any number of vertices. Points are generated at an exact interval measured *along* the line (defaults: 50 m sources, 25 m receivers).
-- **Snap to road/track.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
+- **Optional snapping to a road/track shapefile.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
 - **Smoothing** of free-hand lines (Chaikin) when snapping is off.
 - **Single arbitrary source/receiver points**, point deletion, and deletion of a selected line.
 - **Undo / redo** of every survey change (drawing, 3D grids, infill, deletes, CSV imports), up to 50 steps. While drawing, undo takes back the last vertex.
@@ -29,11 +29,12 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Move or rotate a grid later** by dragging it on the map, or by an exact distance or angle. Infill sources made on its receiver lines follow.
 - Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins.
 
-![Create 3D grid: preview of a slanted grid over the basemap](docs/screenshots/08_grid_slant.png)
+![Add 3D Grid: preview of a slanted grid over the basemap](docs/screenshots/08_grid_slant.png)
 
 **Editing**
 - **Delete target toggle** (Sources / Receivers / Both). It applies to every delete tool, so you can clear receivers in an area without touching the sources on top of them.
 - **Delete a whole line** by clicking it on the map. The line under the cursor is highlighted. This works for digitized lines and for CSV-loaded lines (grouped by their `Line` column).
+- **Delete a whole 3D grid** by clicking any of its points. Infill made on its receiver lines is deleted with it.
 - **Delete by rectangle** (drag a box) or **by polygon** (click vertices, then right-click to close). You confirm before anything is removed.
 - **Source infill on receiver lines**: generates a source line along one receiver line, or along all of them at once.
   - Set the **source spacing in metres**. It can be wider or closer than the receiver spacing.
@@ -50,8 +51,8 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Bins follow the 3D grid**: after rotating a grid, recalculate and the bins take the direction of the newest grid. You can also type the direction, for example for a rotated survey imported from CSV.
 - An **out-of-date warning** on the map after any change to the survey or bin settings. Click it to recalculate.
 - **CMP fold map** at a user-defined bin size (default 25 m), computed with vectorized NumPy in chunks so large surveys stay fast.
-- **Offset classes (near / mid / far)**: either automatic (33rd/66th percentile of all offsets) or manual thresholds. Offset is the full source–receiver distance.
-- A choice of colour maps (or your own three colours), adjustable scale and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
+- **Offset classes (near / mid / far)**: either automatic (33rd/66th percentile of all offsets) or manual thresholds. Offset is the full source–receiver distance. One **Calculate** click makes the full, near, mid and far maps.
+- A choice of colour maps (or your own three colours), adjustable minimum, maximum and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
 - **Fold map files**: export any fold map to CSV, and load two fold maps (A and B) to view them. 🚧 **Stacking A + B is under maintenance** and switched off for now.
 
 **Shot template / swath** 🚧 *under maintenance*
@@ -68,7 +69,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 |---|---|
 | ![Full-offset fold map](docs/screenshots/02_fold_full.png) | ![Far-offset fold map](docs/screenshots/03_fold_far_offset.png) |
 
-![Statistics in the Tools tab and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
+![Statistics in the Fold Map tab and a zoomed view of 25 m CMP bins at a line crossing](docs/screenshots/04_statistics_bingrid.png)
 
 ---
 
@@ -139,13 +140,13 @@ The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (
 
 1. **File tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
 2. **File tab → Load Shapefile** → `examples/example_roads.shp`.
-3. **Survey Design tab → Snap to road**: pick `example_roads.shp` as the **Snap layer** and tick **Snap new lines and points**.
+3. **Survey Design tab → Add sources and receivers → Draw**: tick **Snap new lines and points to a shapefile**. `example_roads.shp` is chosen automatically.
 4. **File tab → Load Receiver CSV** → `examples/example_receivers.csv`.
 5. Press **S** (or click **Survey Design → ✦ Source line**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
-6. **Tools tab → Calculate Fold Map**. Use the *Show offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
+6. **Fold Map tab → Calculate**. Use the *Show offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
 7. **File tab → Export → Sources / Receivers** to save the design.
 
-To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 5. Alternatively, go to **Survey Design → Infill sources** and click **Create Infill Sources** to put sources along the receiver lines.
+To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 5. Alternatively, go to **Survey Design → Add sources and receivers → Infill Sources** and click **Create Infill Sources** to put sources along the receiver lines.
 
 ---
 
@@ -156,15 +157,15 @@ The window has five general tabs along the top. The sidebar shows all the tools 
 ### General tabs
 
 - **File**: save and load sessions; import and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); export sources, receivers and fold maps to CSV.
-- **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, scale maximum and opacity, and save a Home view. Symbols and colours are saved with the session.
-- **Survey Design**: has six sections, with the list of digitized lines and points below them (double-click an item to delete it).
-  - *Add sources and receivers*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing.
-  - *Create 3D grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre.
+- **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, their minimum and maximum fold, and the opacity, and save a Home view. Symbols and colours are saved with the session.
+- **Survey Design**: has three sections, with the list of digitized lines and points below them (double-click an item to delete it).
+  - *Add sources and receivers* has three subtabs:
+    - *Draw*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing. Tick **Snap new lines and points to a shapefile** to make them follow roads; the snap layer and max snap distance (default 25 m) appear while it is on.
+    - *Add 3D Grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre.
+    - *Infill Sources*: fills a receiver line with regularly spaced sources. Pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
   - *Shot template / swath*: 🚧 under maintenance.
-  - *Snap to road*: the on/off switch, the snap layer and the max snap distance (default 25 m).
-  - *Infill sources*: pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
-  - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, in a box, in a polygon).
-- **Tools**: *Fold map* (bin size, bin direction, calculate, full/near/mid/far), *Offset classes* (auto or manual near/far thresholds), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
+  - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, whole 3D grid, in a box, in a polygon).
+- **Fold Map**: *Calculate Fold Map* (bin size and direction, automatic or manual offset classes, **Calculate**, and which offsets to show), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
 - **Help**: empty for now.
 
 ### Tools and keyboard shortcuts
@@ -185,6 +186,7 @@ The shortcuts work from any tab. A drawing or delete shortcut also opens its sec
 | ▲ Single receiver | `Shift+R` | Each click places one receiver. |
 | ✕ One point | `D` | Click a point to delete it. The nearest point is highlighted on hover. |
 | ✂ Whole line | `L` | Click any point of a line to delete the whole line. The line is highlighted on hover. |
+| ▦ Whole 3D grid | `Shift+G` | Click any point of a 3D grid to delete the whole grid. The grid is highlighted on hover. |
 | ⬚ In a box | `B` | Drag a rectangle; the targeted points inside are deleted after you confirm. |
 | ⬠ In a polygon | `Shift+B` | Click the corners, then right-click (or double-click) to close; the targeted points inside are deleted after you confirm. |
 | ✥ Drag to move | `M` | Grab a 3D grid, or its preview, and drag it. |
@@ -287,11 +289,14 @@ The cost scales with *sources × receivers*. Use a larger bin size while iterati
 
 ---
 
+See [CHANGELOG.md](CHANGELOG.md) for what changed recently.
+
 ## Repository layout
 
 ```
 wvl_SeisCouture/
 ├── wvl_SeisCouture.py           # the application (single module)
+├── CHANGELOG.md                 # what changed, by date
 ├── pyproject.toml               # dependencies + the wvl_SeisCouture command
 ├── uv.lock                      # exact, cross-platform dependency versions (commit it)
 ├── .python-version              # Python version uv uses (3.12)
