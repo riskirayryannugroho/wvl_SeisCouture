@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Draw lines and snap to roads - wvl_SeisCouture Help</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<h1>Draw lines and snap to roads</h1>
+<p>Go to <b class="ui">Survey Design</b>, then <b class="ui">Add sources and receivers</b>, then the subtab <b class="ui">Draw</b>.</p>
+<h2>Draw a line</h2>
+<ol>
+<li>Set the <b class="ui">Source Interval (m):</b> or <b class="ui">Receiver Interval (m):</b>. This is the distance between stations.</li>
+<li>Click <b class="ui">✦ Source line</b> (key S) or <b class="ui">▲ Receiver line</b> (key R).</li>
+<li>Left-click on the map for each corner of the line.</li>
+<li>Right-click or double-click to finish.</li>
+</ol>
+<p>Wrong corner? Press Ctrl+Z to take back the last click. To stop without a line, click <b class="ui">Cancel</b>.</p>
+<h2>Follow a road</h2>
+<ol>
+<li>Load the roads with <b class="ui">Load Shapefile</b> in the <b class="ui">File</b> tab.</li>
+<li>In <b class="ui">Draw</b>, tick <b class="ui">Snap new lines and points to a shapefile</b>. Check that the <b class="ui">Snap layer:</b> is the right file.</li>
+<li>Start a line and move the mouse near a road. A <b>magenta ring</b> shows where your click will land.</li>
+<li>Click at the start and at the end of the road. The line follows the road between your clicks.</li>
+<li>Where roads split, click again to choose the way. Right-click to finish.</li>
+</ol>
+<p class="pic"><img src="images/draw_and_snap.jpg" alt="Three clicks, and the line follows the road. The ring marks the next click."></p>
+<p class="caption">Three clicks, and the line follows the road. The ring marks the next click.</p>
+<p class="tip"><b>No ring?</b> Then no road is close enough. Click closer to the road, zoom in, or make the <b class="ui">Max snap distance (m):</b> larger.</p>
+<p class="warn">When you finish a line, read the message at the bottom of the window. It says if some points are not on a road.</p>
+<h2>Single points</h2>
+<p>Click <b class="ui">✦ Single source</b> or <b class="ui">▲ Single receiver</b>. Each click places one point. With snapping on, it goes to the nearest road.</p>
+<p class="nav">Previous: <a href="load_data.html">Load a map, roads and CSV</a> | Next: <a href="grid_3d.html">Add, move and rotate a 3D grid</a></p>
+</body>
+</html>

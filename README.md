@@ -17,7 +17,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 
 **Digitizing**
 - **Source and receiver lines** with any number of vertices. Points are generated at an exact interval measured *along* the line (defaults: 50 m sources, 25 m receivers).
-- **Optional snapping to a road/track shapefile.** The whole traced path is snapped onto a chosen shapefile layer, then re-spaced along the road, so station spacing stays correct on winding roads.
+- **Optional snapping to a road/track shapefile.** Click along a road and the line follows it from click to click, through bends and junctions. Stations are spaced along the road, so the spacing stays correct on winding roads. The line is previewed while you click.
 - **Smoothing** of free-hand lines (Chaikin) when snapping is off.
 - **Single arbitrary source/receiver points**, point deletion, and deletion of a selected line.
 - **Undo / redo** of every survey change (drawing, 3D grids, infill, deletes, CSV imports), up to 50 steps. While drawing, undo takes back the last vertex.
@@ -27,7 +27,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Orthogonal** or **slant** layouts (18.4°, 26.6°, 45° or any angle), with their own line and station spacings.
 - Draw the area on the map or type its size, centre and direction. A live preview shows the grid and its station counts before you create it.
 - **Move or rotate a grid later** by dragging it on the map, or by an exact distance or angle. Infill sources made on its receiver lines follow.
-- Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins.
+- Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins, when they give uneven fold, and how short the shortest offset is in the worst bin.
 
 ![Add 3D Grid: preview of a slanted grid over the basemap](docs/screenshots/08_grid_slant.png)
 
@@ -55,12 +55,15 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - A choice of colour maps (or your own three colours), adjustable minimum, maximum and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
 - **Fold map files**: export any fold map to CSV, and load two fold maps (A and B) to view them. 🚧 **Stacking A + B is under maintenance** and switched off for now.
 
-**Shot template / swath** 🚧 *under maintenance*
-- Planned: choose which receivers are live for each shot (receiver lines × receivers per line) and roll that template across the survey. The section is visible, but its settings are switched off.
-- Until then, the fold map counts **every receiver as live for every shot**, so it can be much higher than the fold of a real template survey.
+**Shot template / swath**
+- Set how far the **live receivers** reach from each shot, along and across the receiver lines. The fold map then counts only those receivers, as in a real survey rolled one receiver line at a time.
+- The map shows the live receivers of one shot. For a 3D grid you also see the number of lines and receivers, the expected fold, and where full fold starts.
+- Without a template, the fold map counts **every receiver as live for every shot**, which is much higher than the fold of a real survey. The Fold Map tab tells you which one is used.
+
+![Shot template: live receivers of one shot in the middle of a 3D grid](docs/screenshots/09_shot_template.png)
 
 **Data in and out**
-- Import existing source/receiver stations from CSV.
+- Import existing source/receiver stations from CSV, and **append** more CSV files to them.
 - Export all stations (loaded + digitized + arbitrary) as `Line, Point, SP, X, Y, Z` CSV.
 - Save and restore the whole working session (`.ssd`).
 - A live statistics panel shows point counts per category and fold min/max/mean/median/coverage.
@@ -156,17 +159,17 @@ The window has five general tabs along the top. The sidebar shows all the tools 
 
 ### General tabs
 
-- **File**: save and load sessions; import and clear the GeoTIFF, shapefiles and source/receiver CSVs; set the project EPSG and the raster detail cap (DPI); export sources, receivers and fold maps to CSV.
+- **File**: save and load sessions; import and clear the GeoTIFF and shapefiles; load source/receiver CSVs, or **Append** another CSV to the stations already loaded; set the project EPSG and the raster detail cap (DPI); export sources, receivers and fold maps to CSV.
 - **Display**: show or hide each layer (including the fold map and bin grid), choose the symbol and size of sources and receivers, set the fold map colours, their minimum and maximum fold, and the opacity, and save a Home view. Symbols and colours are saved with the session.
 - **Survey Design**: has three sections, with the list of digitized lines and points below them (double-click an item to delete it).
   - *Add sources and receivers* has three subtabs:
     - *Draw*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing. Tick **Snap new lines and points to a shapefile** to make them follow roads; the snap layer and max snap distance (default 25 m) appear while it is on.
     - *Add 3D Grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre.
     - *Infill Sources*: fills a receiver line with regularly spaced sources. Pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
-  - *Shot template / swath*: 🚧 under maintenance.
+  - *Shot template / swath*: tick **Use a shot template for the fold map** and set the distances along and across the receiver lines. Use multiples of the line spacings for an even fold. Then calculate the fold map again.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, whole 3D grid, in a box, in a polygon).
-- **Fold Map**: *Calculate Fold Map* (bin size and direction, automatic or manual offset classes, **Calculate**, and which offsets to show), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
-- **Help**: empty for now.
+- **Fold Map**: *Calculate Fold Map* (bin size and direction, the shot template in use, automatic or manual offset classes, **Calculate**, and which offsets to show), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
+- **Help**: short how-to pages with pictures, shown in place of the map; they work without internet. Press **F1** anywhere to open the page about the tool you are using. **Go to This Tool** takes you back to it.
 
 ### Tools and keyboard shortcuts
 
@@ -199,8 +202,11 @@ The shortcuts work from any tab. A drawing or delete shortcut also opens its sec
 
 ### Snapping tips
 
-- Snapping uses the nearest road vertex within **Max Snap Distance**. A part of your trace that is farther than this from the road is left unsnapped. On winding roads, click more vertices, or raise the snap distance.
-- The snap index is built at 5 m along the road geometry, so the snapped path follows curves closely.
+- Two clicks are enough for a whole road: the line follows it between them. Click again where the road splits, to choose the way.
+- A magenta ring shows where the next click will snap. No ring means that no road is close enough.
+- A click snaps if it is within **Max snap distance** of a road, or within 15 pixels of it on screen when you are zoomed out.
+- A click farther away stays where it is, joined by straight lines. The status bar then says how many points are on a road.
+- Roads are joined where they cross, and where one ends within 10 m of another. Between roads that do not connect, the line goes straight.
 
 ---
 
@@ -218,6 +224,11 @@ The file must be comma-delimited with a header row. Column names are case-insens
 | `Line` | no | Line number. Used to group the stations for *Delete Line* and *Source Infill*; stations within a line are ordered by `SP`. If absent, the whole file counts as one line. |
 
 Any other columns are ignored.
+
+**Load** replaces the stations loaded from CSV before; **Append** adds to them. When appending:
+
+- Stations at the same place (to 1 cm) as loaded ones would count double in the fold, so the app asks whether to leave them out.
+- If the new file uses line numbers that are already loaded, all its line numbers are raised by 1000 (or 2000, …), so that lines of different files stay separate.
 
 ### Station CSV (export)
 
@@ -305,7 +316,10 @@ wvl_SeisCouture/
 │   ├── example_roads.shp (+ .dbf .shx .prj .cpg)
 │   ├── example_sources.csv
 │   └── example_receivers.csv
-├── docs/screenshots/            # images used in this README
+├── wvl_SeisCouture_help/        # HTML pages and pictures of the Help tab
+├── docs/
+│   ├── knowledge_base.md        # 3D survey design explained, with book references
+│   └── screenshots/             # images used in this README
 └── tools/
     ├── make_example_data.py     # regenerates examples/
     └── make_screenshots.py      # regenerates docs/screenshots/ by driving the GUI
@@ -317,6 +331,18 @@ To regenerate the demo data and screenshots:
 uv run python tools/make_example_data.py
 uv run python tools/make_screenshots.py
 ```
+
+---
+
+## Knowledge base and reference
+
+New to 3D survey design? [**docs/knowledge_base.md**](docs/knowledge_base.md) explains the topics behind this app in simple words: grid layouts, spacings, shot templates, fold maps, offset classes and obstacles, with formulas, examples and a checklist.
+
+It is based on, and gives page numbers of:
+
+> Vermeer, G. J. O., 2012, *3D Seismic Survey Design*, 2nd edition: Geophysical References Series No. 12, Society of Exploration Geophysicists. ISBN 978-1-56080-303-4. <https://doi.org/10.1190/1.9781560803041>
+
+The shot template and the grid checks in the app follow this book. The book is copyrighted by SEG, so its PDF is not included here.
 
 ---
 

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Word list and problems - wvl_SeisCouture Help</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<h1>Word list and problems</h1>
+<p class="pic"><img src="images/words.png" alt="A 3D survey seen from above"></p>
+<p class="caption">A 3D survey seen from above</p>
+<h2>Word list</h2>
+<table border="1" cellspacing="0">
+<tr><th>Word</th><th>Meaning</th></tr>
+<tr><td><b>Source, shot</b></td><td>The place where energy is put into the ground</td></tr>
+<tr><td><b>Receiver, station</b></td><td>The place where the ground motion is recorded</td></tr>
+<tr><td><b>Offset</b></td><td>The distance from a source to a receiver</td></tr>
+<tr><td><b>Midpoint</b></td><td>The point halfway between a source and a receiver</td></tr>
+<tr><td><b>Bin</b></td><td>A small square on the map that collects midpoints</td></tr>
+<tr><td><b>Fold</b></td><td>The number of midpoints in a bin</td></tr>
+<tr><td><b>Shot template</b></td><td>The receivers that are live for a shot</td></tr>
+<tr><td><b>Swath</b></td><td>One row of template positions along the receiver lines</td></tr>
+<tr><td><b>Inline, crossline</b></td><td>Along the receiver lines, across the receiver lines</td></tr>
+<tr><td><b>Orthogonal, slanted</b></td><td>Source lines cross the receiver lines at 90°, or at another angle</td></tr>
+<tr><td><b>EPSG</b></td><td>A number for a map coordinate system. 32654 is UTM zone 54N</td></tr>
+</table>
+<h2>Common problems</h2>
+<table border="1" cellspacing="0">
+<tr><th>Problem</th><th>What to do</th></tr>
+<tr><td>I see nothing on the map</td><td>Click <b class="ui">⛶ Fit all</b>. In <b class="ui">Display</b>, check that the layer is ticked.</td></tr>
+<tr><td>The roads are in the wrong place</td><td>Click <b class="ui">Clear All</b> beside <b class="ui">Load Shapefile</b>. Load the GeoTIFF or type the EPSG, then load the roads again.</td></tr>
+<tr><td>My line does not follow the road</td><td>Tick <b class="ui">Snap new lines and points to a shapefile</b> <b>before</b> you draw. Click where the magenta ring appears.</td></tr>
+<tr><td>The fold is much too high</td><td>Turn on the shot template. See <a href="fold_map.html">Shot template and fold map</a>.</td></tr>
+<tr><td>The fold map has only one colour</td><td>In <b class="ui">Display</b>, set the highest fold near the highest value of your map.</td></tr>
+<tr><td>The CSV does not load</td><td>The first row must contain the names X and Y, and the columns must be separated by commas.</td></tr>
+<tr><td>I clicked and something disappeared</td><td>A delete tool was on. Press Ctrl+Z, then click <b class="ui">✋ Pan</b>.</td></tr>
+</table>
+<h2>Want to know more?</h2>
+<p>The <a href="https://github.com/riskirayryannugroho/wvl_SeisCouture/blob/main/docs/knowledge_base.md">knowledge base</a> explains how to choose the distances for a survey, with formulas and examples. It is based on: G. J. O. Vermeer, <i>3D Seismic Survey Design</i>, 2nd edition, 2012. This link needs the internet.</p>
+<p class="nav">Previous: <a href="delete_and_save.html">Delete, undo, save and export</a></p>
+</body>
+</html>

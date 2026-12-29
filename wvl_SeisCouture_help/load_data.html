@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Load a map, roads and CSV - wvl_SeisCouture Help</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<h1>Load a map, roads and CSV</h1>
+<p>Everything on this page is in the <b class="ui">File</b> tab, in the box <b class="ui">Import</b>.</p>
+<p class="pic"><img src="images/load_data.png" alt="The File tab"></p>
+<p class="caption">The File tab</p>
+<h2>Background map</h2>
+<ol>
+<li>Click <b class="ui">Load GeoTIFF</b> and choose a .tif file.</li>
+<li>The coordinate system (EPSG) is taken from the file.</li>
+</ol>
+<p class="tip"><b>Load the GeoTIFF first.</b> Shapefiles are converted to the EPSG that is set at the moment you load them. Without a GeoTIFF, type the EPSG code before you load a shapefile. 32654 is UTM zone 54N.</p>
+<h2>Roads, tracks, borders</h2>
+<ol>
+<li>Click <b class="ui">Load Shapefile</b> and choose the .shp file. Keep its .shx, .dbf and .prj files in the same folder.</li>
+<li>Repeat this for more shapefiles.</li>
+</ol>
+<h2>Sources and receivers from CSV</h2>
+<ol>
+<li>Click <b class="ui">Load Source CSV</b> or <b class="ui">Load Receiver CSV</b>.</li>
+<li>To add a second file, click <b class="ui">Append</b> beside it.</li>
+</ol>
+<p class="warn"><b>Load replaces, Append adds.</b> <b class="ui">Load Source CSV</b> removes the sources from the CSV you loaded before. Lines that you drew stay.</p>
+<p>The CSV needs a first row with column names, and commas between the columns:</p>
+<table border="1" cellspacing="0">
+<tr><th>Column</th><th>Needed?</th><th>Meaning</th></tr>
+<tr><td>X, Y</td><td>Yes</td><td>Position in metres, in the coordinate system of the project</td></tr>
+<tr><td>Line</td><td>No</td><td>Line number. It lets you delete or infill one line at a time</td></tr>
+<tr><td>SP</td><td>No</td><td>Station number. It gives the order along the line</td></tr>
+<tr><td>Z</td><td>No</td><td>Height</td></tr>
+</table>
+<h2>When you append</h2>
+<ul>
+<li>If stations are at the same place as loaded ones, the app asks whether to leave them out. Choose Yes, or they count double in the fold.</li>
+<li>If the new file uses the same line numbers, 1000 (or 2000, and so on) is added to its numbers. The lines stay separate.</li>
+</ul>
+<p class="nav">Previous: <a href="quick_start.html">Quick start</a> | Next: <a href="draw_and_snap.html">Draw lines and snap to roads</a></p>
+</body>
+</html>

@@ -26,7 +26,10 @@ import geopandas as gpd
 import rasterio
 import rasterio.enums
 import rasterio.windows
+import shapely
 from shapely.geometry import LineString
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 import matplotlib
@@ -43,10 +46,11 @@ from PyQt5.QtWidgets import (
     QDoubleSpinBox, QSpinBox, QCheckBox, QRadioButton, QComboBox,
     QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
     QToolBar, QToolButton, QTabBar, QStackedWidget, QAction, QActionGroup, QTextEdit, QSizePolicy,
-    QScrollArea, QToolBox, QGridLayout, QColorDialog, QAbstractSpinBox
+    QScrollArea, QToolBox, QGridLayout, QColorDialog, QAbstractSpinBox,
+    QTextBrowser
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QTimer
-from PyQt5.QtGui import QColor, QFont
+from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QTimer, QUrl
+from PyQt5.QtGui import QColor, QDesktopServices, QFont
 
 # ============================================================
 # CONSTANTS
@@ -80,7 +84,20 @@ MODE_SECTION = {'delete_point': (SEC_DELETE, None), 'delete_line': (SEC_DELETE, 
                 'delete_rect': (SEC_DELETE, None), 'delete_poly': (SEC_DELETE, None),
                 'grid_area': (SEC_ADD, SUB_GRID), 'move_grid': (SEC_ADD, SUB_GRID),
                 'rotate_grid': (SEC_ADD, SUB_GRID)}      # others: SEC_ADD, SUB_DRAW
+# Help pages: (file, title, place in the app it is about as _open_section() arguments)
+HELP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'wvl_SeisCouture_help')
+HELP_TOPICS = [
+    ('quick_start.html',    "Quick start",                   (TAB_FILE,)),
+    ('load_data.html',      "Load a map, roads and CSV",     (TAB_FILE,)),
+    ('draw_and_snap.html',  "Draw lines and snap to roads",  (TAB_DESIGN, SEC_ADD, SUB_DRAW)),
+    ('grid_3d.html',        "Add, move and rotate a 3D grid", (TAB_DESIGN, SEC_ADD, SUB_GRID)),
+    ('infill.html',         "Infill sources",                (TAB_DESIGN, SEC_ADD, SUB_INFILL)),
+    ('fold_map.html',       "Shot template and fold map",    (TAB_FOLD,)),
+    ('delete_and_save.html', "Delete, undo, save and export", (TAB_DESIGN, SEC_DELETE)),
+    ('words_and_problems.html', "Word list and problems",    None),
+]
 HOVER_MODES = ('delete_point', 'delete_line', 'delete_grid')   # highlight what a click deletes
+DRAW_MODES = ('source_line', 'receiver_line', 'source_point', 'receiver_point')
 RECT_MODES = ('delete_rect', 'grid_area')     # modes that drag a rectangle
 NAV_MODES = ('pan', 'zoom_box')     # modes that move the view, not the survey
 
@@ -96,7 +113,11 @@ FOLD_CMAPS = [("Rainbow (jet)", 'jet'), ("Rainbow, smoother (turbo)", 'turbo'),
               ("Yellow → red", 'YlOrRd'), ("Yellow → blue", 'YlGnBu'),
               ("Red → green", 'RdYlGn'), ("Grey", 'Greys'),
               ("Custom colours…", CUSTOM_CMAP)]
+SNAP_STEP = 5.0         # metres between the points a road is sampled at
+SNAP_PIXELS = 15        # a click this close to a road on screen always snaps
+ROAD_GAP = 10.0         # a road ending this close to another one is joined to it (m)
 MAX_GRID_STATIONS = 100_000
+DEFAULT_TEMPLATE_OFFSET = 1600.0   # metres: 4 line spacings of the default 3D grid
 # 3D grid layouts: (label, source line slant in degrees away from orthogonal; None = typed)
 GRID_LAYOUTS = [("Orthogonal (90° crossing)", 0.0),
                 ("Slant 18.4° (1 across : 3 along)", float(np.degrees(np.arctan(1 / 3)))),
@@ -140,6 +161,8 @@ class SurveyData:
         self.snap_gdf = None
         self.snap_tree = None
         self.snap_coords = None             # np.ndarray (N,2)
+        self.snap_graph = None              # road network between snap_coords
+        self.snap_roads = None              # stretch of road each of them is on
 
         # Loaded CSV survey points
         self.loaded_sources: Optional[pd.DataFrame] = None
@@ -353,81 +376,140 @@ def _dedupe_consecutive(coords: np.ndarray, tol: float = 1e-6) -> np.ndarray:
     return np.array(keep, dtype=np.float64)
 
 
-def build_snap_tree(snap_gdf: gpd.GeoDataFrame, densify_interval: float = 5.0):
-    """Build a cKDTree from densified points along shapefile geometries.
+def build_snap_network(snap_gdf: gpd.GeoDataFrame, step: float = SNAP_STEP) -> tuple:
+    """Turn the shapes of a layer into (tree, coords, graph, roads) for snapping.
 
-    Rather than using only existing vertices (which may be hundreds of metres
-    apart), each line/polygon ring is sampled every *densify_interval* metres so
-    that snap works for any point close to the line, not just near a vertex.
+    *coords* holds the original vertices plus extra points, at most *step* metres
+    apart, so any place along a road can be snapped to. *graph* links neighbouring
+    points with their distance; *roads* numbers the stretch of road each point is on
+    (-1 = none). Roads are joined where they cross, and where one
+    ends within ROAD_GAP of another, so a route can turn from road to road.
+    Point shapes can be snapped to, but have no links. Returns four times
+    None if there is nothing to snap to.
     """
-    coords_list = []
-    for geom in snap_gdf.geometry:
-        if geom is None:
-            continue
-        gtype = geom.geom_type
+    shapes = shapely.get_parts(np.array([g for g in snap_gdf.geometry
+                                         if g is not None and not g.is_empty], dtype=object))
+    kind = shapely.get_type_id(shapes)
+    polygons = shapes[kind == 3]
+    lines = np.concatenate([shapes[(kind == 1) | (kind == 2)], shapely.get_rings(polygons)])
+    points = shapely.get_coordinates(shapes[kind == 0])
 
-        # Collect individual line-like objects
-        if gtype == 'Point':
-            coords_list.append((geom.x, geom.y))
-            continue
-        elif gtype == 'LineString':
-            lines = [geom]
-        elif gtype == 'MultiLineString':
-            lines = list(geom.geoms)
-        elif gtype == 'Polygon':
-            lines = [geom.exterior] + list(geom.interiors)
-        elif gtype == 'MultiPolygon':
-            lines = []
-            for g in geom.geoms:
-                lines.append(g.exterior)
-                lines.extend(g.interiors)
+    # Cut the roads where they cross, then sample them
+    if len(lines):
+        lines = shapely.get_parts(shapely.node(shapely.multilinestrings(
+            [shapely.linestrings(shapely.get_coordinates(q)) for q in lines])))
+        xy, road = shapely.get_coordinates(shapely.segmentize(lines, step), return_index=True)
+    else:
+        xy, road = np.empty((0, 2)), np.empty(0, dtype=int)
+    if len(xy) + len(points) == 0:
+        return None, None, None, None
+
+    _, first, node = np.unique(np.round(np.vstack([xy, points]), 2), axis=0,
+                               return_index=True, return_inverse=True)
+    node = node.ravel()
+    coords = np.vstack([xy, points])[first]
+    tree = cKDTree(coords)
+    if not len(xy):
+        return tree, coords, None, None
+
+    same = road[1:] == road[:-1]
+    a, b = node[:len(xy) - 1][same], node[1:len(xy)][same]
+    a, b = a[a != b], b[a != b]
+    # Join loose road ends to another road close by
+    loose = np.flatnonzero(np.bincount(np.concatenate([a, b]), minlength=len(coords)) == 1)
+    road_of = np.full(len(coords), -1)
+    road_of[node[:len(xy)]] = road
+    joins = []
+    for end, near in zip(loose, tree.query_ball_point(coords[loose], ROAD_GAP, workers=1)):
+        near = [k for k in near if road_of[k] not in (-1, road_of[end])]
+        if near:
+            joins.append((end, min(near, key=lambda k: np.hypot(*(coords[k] - coords[end])))))
+    if joins:
+        a, b = (np.concatenate([q, extra]) for q, extra in zip((a, b), np.array(joins).T))
+    # One entry per pair: the matrix would add up repeated ones
+    a, b = np.unique(np.sort(np.column_stack([a, b]), axis=1), axis=0).T
+    length = np.hypot(*(coords[a] - coords[b]).T)
+    graph = coo_matrix((length, (a, b)), shape=(len(coords),) * 2).tocsr()
+    return tree, coords, graph, road_of
+
+
+def follow_roads(vertices: list, tree, coords: np.ndarray, graph, roads,
+                 max_dist: float) -> np.ndarray:
+    """Path through the clicked *vertices* that follows the roads between them.
+
+    A click within *max_dist* of a road moves onto it, and the path runs along the
+    roads from each such click to the next. Where several roads are that close, the
+    one that gives the most direct route wins, unless the click was clearly on
+    another. A click farther away stays where it is, joined by straight lines. If two
+    clicks lie on roads that do not connect, the straight line between them is
+    snapped wherever a road is close enough.
+    """
+    clicks = np.asarray(vertices, dtype=np.float64).reshape(-1, 2)
+
+    # Road points each click may move to: the nearest one of every road close by
+    options = []
+    for click in clicks:
+        dist, k = tree.query(click, k=1, workers=1)      # workers=1 required on Windows
+        near = [int(k)] if dist <= max_dist else []
+        if near and graph is not None:
+            close = np.array(tree.query_ball_point(click, max_dist, workers=1))
+            close = close[np.argsort(np.hypot(*(coords[close] - click).T), kind='stable')]
+            near = close[np.sort(np.unique(roads[close], return_index=True)[1])][:6].tolist()
+        options.append(near)
+
+    def away(i):         # moving a click costs more than a detour of the same length
+        return 3 * np.hypot(*(coords[options[i]] - clicks[i]).T) if options[i] else np.zeros(1)
+
+    # Cheapest way to each option of each click, coming from the options of the one before
+    cost, steps = away(0), []
+    for i in range(len(clicks) - 1):
+        a, b = options[i], options[i + 1]
+        straight = float(np.hypot(*(clicks[i + 1] - clicks[i])))
+        limit = 3 * straight + 200 + 6 * max_dist        # a longer detour is no route
+        length = np.full((max(len(a), 1), max(len(b), 1)), limit)
+        before = None
+        if a and b and graph is not None:
+            found, before = dijkstra(graph, directed=False, indices=a, limit=limit,
+                                     return_predecessors=True)
+            length = np.minimum(found[:, b], limit)
+        total = cost[:, None] + length
+        steps.append((total.argmin(axis=0), length < limit, before))
+        cost = total.min(axis=0) + away(i + 1)
+
+    # Walk back from the last click to find the choice made at each click
+    pick = [int(cost.argmin())]
+    for came_from, _, _ in steps[::-1]:
+        pick.append(int(came_from[pick[-1]]))
+    pick.reverse()
+    ends = np.array([coords[o[p]] if o else c for o, p, c in zip(options, pick, clicks)])
+
+    path = [ends[:1]]
+    last = None                      # road points of the previous stretch, if it followed roads
+    for i, (_, connected, before) in enumerate(steps):
+        route = None
+        if connected[pick[i], pick[i + 1]]:
+            route = [options[i + 1][pick[i + 1]]]
+            while route[-1] != options[i][pick[i]]:
+                route.append(int(before[pick[i], route[-1]]))
+            route.reverse()
+            # A click just beside a junction lands on the side road: leave out that
+            # short way in and back
+            if last:
+                n = 0
+                while n + 1 < min(len(last), len(route)) and last[-2 - n] == route[n + 1]:
+                    n += 1
+                if n and np.hypot(*np.diff(coords[route[:n + 1]], axis=0).T).sum() <= max_dist:
+                    path[-1] = path[-1][:-n]
+                    route = route[n:]
+            path.append(coords[route])
+        elif options[i] and options[i + 1]:
+            fine = densify_polyline([ends[i], ends[i + 1]], SNAP_STEP)
+            d, k = tree.query(fine, k=1, workers=1)
+            path.append(np.where((d <= max_dist)[:, None], coords[k], fine))
         else:
-            continue
-
-        # Densify each line by sampling every densify_interval metres
-        for line in lines:
-            total = line.length
-            if total < 1e-6:
-                coords_list.extend(line.coords)
-                continue
-            dists = np.arange(0.0, total + densify_interval * 0.5, densify_interval)
-            for d in dists:
-                pt = line.interpolate(min(d, total))
-                coords_list.append((pt.x, pt.y))
-
-    if not coords_list:
-        return None, None
-    coords_array = np.array(coords_list, dtype=np.float64)
-    return cKDTree(coords_array), coords_array
-
-
-def snap_points_to_road(points_df: pd.DataFrame, snap_tree,
-                         snap_coords: np.ndarray,
-                         max_snap_dist: float = 50.0) -> pd.DataFrame:
-    """Snap each point to the nearest road vertex within max_snap_dist."""
-    if snap_tree is None or len(points_df) == 0:
-        return points_df
-    pts = points_df[['x', 'y']].values.astype(np.float64)
-    dists, idxs = snap_tree.query(pts, k=1, workers=1)  # workers=1 required on Windows
-    result = points_df.copy()
-    mask = dists <= max_snap_dist
-    if mask.any():
-        result.loc[mask, 'x'] = snap_coords[idxs[mask], 0]
-        result.loc[mask, 'y'] = snap_coords[idxs[mask], 1]
-    return result
-
-
-def snap_single_point(x: float, y: float, snap_tree,
-                       snap_coords: np.ndarray,
-                       max_snap_dist: float = 50.0):
-    """Snap a single coordinate. Returns (snapped_x, snapped_y)."""
-    if snap_tree is None:
-        return x, y
-    pt = np.array([[x, y]], dtype=np.float64)
-    dist, idx = snap_tree.query(pt, k=1, workers=1)
-    if dist[0] <= max_snap_dist:
-        return float(snap_coords[idx[0], 0]), float(snap_coords[idx[0], 1])
-    return x, y
+            path.append(ends[i:i + 2])
+        last = route
+    return _dedupe_consecutive(np.vstack(path))
 
 
 # ============================================================
@@ -441,16 +523,37 @@ def bin_turn(direction: float) -> float:
     return turn if abs(turn) > 1e-3 else 0.0
 
 
+def live_pairs(src_xy: np.ndarray, rec_xy: np.ndarray, live: tuple) -> np.ndarray:
+    """(sources, receivers) mask: which receivers record which source.
+
+    *live* = (max offset along the receiver lines, max offset across them, direction
+    of the receiver lines in degrees from north). In regular geometry these two
+    offsets fully define the shot template that is rolled one line at a time
+    (Vermeer 2012, sections 2.3.3.5 and 4.1.2). One edge of the template is left
+    out, so that templates side by side share no receiver and the fold is regular.
+    """
+    max_along, max_across, direction = live
+    az = np.radians(direction)
+    dx = rec_xy[:, 0].reshape(1, -1) - src_xy[:, 0:1]
+    dy = rec_xy[:, 1].reshape(1, -1) - src_xy[:, 1:2]
+    along = dx * np.sin(az) + dy * np.cos(az)
+    across = dy * np.sin(az) - dx * np.cos(az)
+    eps = 0.001
+    return ((along > eps - max_along) & (along <= max_along + eps)
+            & (across > eps - max_across) & (across <= max_across + eps))
+
+
 def calculate_fold_map(src_xy: np.ndarray, rec_xy: np.ndarray,
                         bin_size: float = 25.0,
                         x_edges: np.ndarray = None,
                         y_edges: np.ndarray = None,
-                        nudge: float = 0.0):
+                        nudge: float = 0.0, live: tuple = None):
     """
     Compute full-offset CMP fold map using chunked vectorized broadcasting.
     CMP = midpoint between each source-receiver pair.
     *nudge* shifts the automatic bin edges a hair down. Turned coordinates carry
     round-off, which would scatter midpoints lying exactly on an edge.
+    *live* limits the receivers of each source, see live_pairs(); None = all live.
     """
     n_src, n_rec = len(src_xy), len(rec_xy)
     if n_src == 0 or n_rec == 0:
@@ -473,6 +576,9 @@ def calculate_fold_map(src_xy: np.ndarray, rec_xy: np.ndarray,
         src_chunk = src_xy[i:i + CHUNK]                       # (chunk, 2)
         cmp_x = (src_chunk[:, 0:1] + rec_xy[:, 0].reshape(1, -1)) / 2.0
         cmp_y = (src_chunk[:, 1:2] + rec_xy[:, 1].reshape(1, -1)) / 2.0
+        if live:
+            on = live_pairs(src_chunk, rec_xy, live)
+            cmp_x, cmp_y = cmp_x[on], cmp_y[on]
         h, _, _ = np.histogram2d(cmp_x.ravel(), cmp_y.ravel(),
                                   bins=[x_edges, y_edges])
         fold += h.T.astype(np.float32)
@@ -484,12 +590,13 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
                                  mode: str = 'auto',
                                  near_threshold=None,
                                  far_threshold=None,
-                                 far_max=None):
+                                 far_max=None, live: tuple = None):
     """
     Compute near/mid/far offset fold maps.
     Auto mode: split at 33rd and 66th percentile; far_max = max offset.
     Manual mode: use supplied near_threshold, far_threshold, and far_max.
     Far offset is value-bounded: far_threshold <= off <= far_max.
+    *live* limits the receivers of each source, see live_pairs(); None = all live.
     """
     n_src, n_rec = len(src_xy), len(rec_xy)
     if n_src == 0 or n_rec == 0:
@@ -500,7 +607,10 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
         sample = src_xy[::max(1, n_src // 5000)]
         off_x = sample[:, 0:1] - rec_xy[:, 0].reshape(1, -1)
         off_y = sample[:, 1:2] - rec_xy[:, 1].reshape(1, -1)
-        all_off = np.sqrt(off_x ** 2 + off_y ** 2).ravel()
+        all_off = np.sqrt(off_x ** 2 + off_y ** 2)
+        all_off = all_off[live_pairs(sample, rec_xy, live)] if live else all_off.ravel()
+        if not len(all_off):
+            return None, None, None, None, None, None
         near_max = float(np.percentile(all_off, 33))
         far_min  = float(np.percentile(all_off, 66))
         far_max  = float(np.max(all_off))
@@ -523,6 +633,9 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
         off = np.sqrt((src_chunk[:, 0:1] - rec_xy[:, 0].reshape(1, -1)) ** 2 +
                       (src_chunk[:, 1:2] - rec_xy[:, 1].reshape(1, -1)) ** 2)
 
+        if live:
+            on = live_pairs(src_chunk, rec_xy, live)
+            cmp_x, cmp_y, off = cmp_x[on], cmp_y[on], off[on]
         for fold_arr, mask in [
             (fold_near, off < near_max),
             (fold_mid,  (off >= near_max) & (off < far_min)),
@@ -977,6 +1090,11 @@ class MapCanvas(FigureCanvasQTAgg):
         self._rect_start = None
         self._rect_patch = None
 
+        # Snapping while drawing, set by the main window
+        self.snap_point = lambda x, y: None      # -> (x, y) on a road, or None
+        self.snap_path = lambda vertices: None   # -> (N, 2) path along the roads, or None
+        self._snap_ring = None                   # shows where a click will snap
+
         # move_grid / rotate_grid drag state
         self._move_from = None       # (x, y) of the press
         self._move_delta = (0.0, 0.0)
@@ -1045,6 +1163,7 @@ class MapCanvas(FigureCanvasQTAgg):
             self._clear_temp_drawing()
         self._clear_rect_drag()
         self._clear_move_drag()
+        self._show_snap_ring(None)
         # Clear hover highlight when leaving delete mode
         if mode not in HOVER_MODES:
             self._clear_hover_marker()
@@ -1183,6 +1302,8 @@ class MapCanvas(FigureCanvasQTAgg):
             self.mouse_moved.emit(event.xdata, event.ydata)
             if self.mode in HOVER_MODES:
                 self._update_hover_marker(event.xdata, event.ydata)
+            elif self.mode in DRAW_MODES:
+                self._show_snap_ring(self.snap_point(event.xdata, event.ydata))
             elif self._move_from is not None:
                 self._drag_move(event.xdata, event.ydata)
             elif self.mode in RECT_MODES and self._rect_start is not None:
@@ -1222,8 +1343,30 @@ class MapCanvas(FigureCanvasQTAgg):
         if len(xs) > 1:
             self._temp_line, = self.ax.plot(xs, ys, '--', color=color,
                                              lw=1.5, alpha=0.75, zorder=20)
+        path = self.snap_path(verts) if self.mode in ('source_line', 'receiver_line') else None
+        if path is not None and len(path):
+            if self._temp_line is not None:
+                self._temp_line.set_data(path[:, 0], path[:, 1])
+                self._temp_line.set(linestyle='-', lw=2.5)
+            xs, ys = zip(*[path[np.hypot(*(path - v).T).argmin()] for v in verts])
         self._temp_scatter = self.ax.scatter(xs, ys, c=color, s=25,
                                               zorder=21, marker='o')
+        self.draw_idle()
+
+    def _show_snap_ring(self, at):
+        """Mark the place on the road where a click will snap (None = hide)."""
+        now = None if self._snap_ring is None else tuple(self._snap_ring.get_offsets()[0])
+        if at == now:
+            return
+        if self._snap_ring is not None:
+            try:
+                self._snap_ring.remove()
+            except Exception:
+                pass
+            self._snap_ring = None
+        if at is not None:
+            self._snap_ring = self.ax.scatter([at[0]], [at[1]], s=130, facecolors='none',
+                                              edgecolors='magenta', linewidths=2, zorder=24)
         self.draw_idle()
 
     def _clear_temp_drawing(self):
@@ -1399,6 +1542,7 @@ class MapCanvas(FigureCanvasQTAgg):
         # --- 10. Infill preview, in-progress rubber-band ---
         self._preview_artists = []       # cleared with the axes
         self._move_ghost = None
+        self._snap_ring = None
         self._draw_preview()
         self._update_temp_drawing()
 
@@ -1799,7 +1943,13 @@ class SeismicSurveyDesigner(QMainWindow):
                                       " border:1px solid #d08a2e; border-radius:3px;")
         self._btn_stale.move(8, 8)
         self._btn_stale.hide()
-        splitter.addWidget(map_container)
+        # The Help tab shows its page in place of the map
+        right = QStackedWidget()
+        right.addWidget(map_container)
+        right.addWidget(self._help_view)
+        self._main_tabs.currentChanged.connect(
+            lambda tab: right.setCurrentIndex(int(tab == TAB_HELP)))
+        splitter.addWidget(right)
 
         splitter.setCollapsible(0, False)
         splitter.setStretchFactor(1, 1)     # extra width goes to the map
@@ -1881,6 +2031,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_go_home = make("🏠 Go to Home", "H", "Return to the remembered view")
         self._act_bin_grid = make("Bin grid", "G", "Show or hide the bin grid")
         self._act_bin_grid.setCheckable(True)
+        self._act_help = make("Help", "F1", "Help about the tool you are using")
 
     def _build_map_strip(self) -> QToolBar:
         """Small bar above the map with the tools needed in every tab."""
@@ -1916,7 +2067,7 @@ class SeismicSurveyDesigner(QMainWindow):
             ("Display",       self._build_display_tab(), "Layers, symbols, colours, saved view"),
             ("Survey Design", self._build_design_tab(),  "Add, infill and delete sources and receivers"),
             ("Fold Map",      self._build_fold_tab(),    "Calculate, compare and summarise fold"),
-            ("Help",          QWidget(),                 "Nothing here yet"),
+            ("Help",          self._build_help_tab(),    "How to use the app  [F1]"),
         ]:
             self._main_tabs.setTabToolTip(self._main_tabs.addTab(name), tip)
             stack.addWidget(self._scrollable(page))
@@ -1985,6 +2136,75 @@ class SeismicSurveyDesigner(QMainWindow):
             return True
         return super().eventFilter(obj, event)
 
+    # ---------- Help Tab ----------
+
+    def _build_help_tab(self) -> QWidget:
+        """Topic list. The page itself is shown in place of the map."""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+        lay.addWidget(QLabel("Choose a topic:"))
+        self._help_list = QListWidget()
+        self._help_list.setStyleSheet("QListWidget::item {padding:6px;}")
+        for _, title, _ in HELP_TOPICS:
+            self._help_list.addItem(title)
+        lay.addWidget(self._help_list, 1)
+        self._btn_help_goto = QPushButton("Go to This Tool")
+        self._btn_help_goto.setToolTip("Leave Help and open the part of the app this page is about")
+        lay.addWidget(self._btn_help_goto)
+        self._btn_help_browser = QPushButton("Open in Web Browser")
+        self._btn_help_browser.setToolTip("Read the page beside the app, or print it")
+        lay.addWidget(self._btn_help_browser)
+        hint = QLabel("Press F1 anywhere in the app to open the page about the tool you are using.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:gray;font-size:9pt;")
+        lay.addWidget(hint)
+
+        self._help_view = QTextBrowser()
+        self._help_view.setOpenExternalLinks(True)      # web links go to the web browser
+        self._help_view.document().setDocumentMargin(18)
+        self._help_list.currentRowChanged.connect(self._show_help_topic)
+        self._help_view.sourceChanged.connect(self._on_help_page_changed)
+        self._btn_help_goto.clicked.connect(self._on_help_goto)
+        self._btn_help_browser.clicked.connect(
+            lambda: QDesktopServices.openUrl(self._help_view.source()))
+        self._help_list.setCurrentRow(0)
+        return w
+
+    def _show_help_topic(self, row: int):
+        url = QUrl.fromLocalFile(os.path.join(HELP_DIR, HELP_TOPICS[row][0]))
+        if row >= 0 and url != self._help_view.source():
+            self._help_view.setSource(url)
+
+    def _on_help_page_changed(self, url: QUrl):
+        """Follow the links inside the pages in the topic list."""
+        row = [t[0] for t in HELP_TOPICS].index(url.fileName())
+        self._help_list.setCurrentRow(row)
+        self._btn_help_goto.setEnabled(HELP_TOPICS[row][2] is not None)
+
+    def _on_help_goto(self):
+        self._open_section(*HELP_TOPICS[self._help_list.currentRow()][2])
+
+    def _on_help_key(self):
+        """F1: open the page about the tab, section or subtab that is open."""
+        tab = self._main_tabs.currentIndex()
+        if tab == TAB_HELP:
+            return
+        here = (tab,)
+        if tab == TAB_DESIGN:
+            here += (self._design_box.currentIndex(),)
+            if here[1] == SEC_ADD:
+                here += (self._add_tabs.currentIndex(),)
+        elif tab == TAB_DISPLAY:
+            here = (TAB_FOLD,)                          # its colours are explained there
+        if here == (TAB_DESIGN, SEC_TEMPLATE):
+            here = (TAB_FOLD,)
+        # Last match: File is Load data rather than Quick start
+        row = max(i for i, t in enumerate(HELP_TOPICS) if t[2] == here)
+        self._help_list.setCurrentRow(row)
+        self._main_tabs.setCurrentIndex(TAB_HELP)
+
     # ---------- File Tab ----------
 
     def _build_file_tab(self) -> QWidget:
@@ -2025,14 +2245,24 @@ class SeismicSurveyDesigner(QMainWindow):
         gl.addWidget(self._shp_label)
 
         self._btn_load_src = QPushButton("Load Source CSV")
-        gl.addWidget(self._btn_load_src)
+        self._btn_load_src.setToolTip("Replaces the sources loaded from CSV before")
+        self._btn_append_src = QPushButton("Append")
+        self._btn_append_src.setToolTip("Add the stations of another CSV to the ones already loaded")
+        row = QHBoxLayout()
+        row.addWidget(self._btn_load_src, 1); row.addWidget(self._btn_append_src)
+        gl.addLayout(row)
         self._src_csv_lbl = QLabel("No source CSV loaded")
         self._src_csv_lbl.setWordWrap(True)
         self._src_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
         gl.addWidget(self._src_csv_lbl)
 
         self._btn_load_rec = QPushButton("Load Receiver CSV")
-        gl.addWidget(self._btn_load_rec)
+        self._btn_load_rec.setToolTip("Replaces the receivers loaded from CSV before")
+        self._btn_append_rec = QPushButton("Append")
+        self._btn_append_rec.setToolTip("Add the stations of another CSV to the ones already loaded")
+        row = QHBoxLayout()
+        row.addWidget(self._btn_load_rec, 1); row.addWidget(self._btn_append_rec)
+        gl.addLayout(row)
         self._rec_csv_lbl = QLabel("No receiver CSV loaded")
         self._rec_csv_lbl.setWordWrap(True)
         self._rec_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
@@ -2217,10 +2447,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._snap_dist.setValue(DEFAULT_SNAP_DIST)
         self._snap_dist.setSingleStep(10.0); self._snap_dist.setDecimals(1)
         so.addWidget(self._snap_dist, 1, 1)
-        hint = QLabel("Import the road shapefile in the File tab first.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:gray;font-size:9pt;")
-        so.addWidget(hint, 2, 0, 1, 2)
+        self._snap_dist.setToolTip(
+            "How far from a road a click may be and still snap to it.\n"
+            f"When zoomed out, a click within {SNAP_PIXELS} pixels of a road always snaps.")
+        self._snap_note = QLabel()
+        self._snap_note.setWordWrap(True)
+        so.addWidget(self._snap_note, 2, 0, 1, 2)
         self._snap_opts.setVisible(False)
         sl.addWidget(self._snap_opts)
         lay.addWidget(snap)
@@ -2291,7 +2523,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._grid_info = QLabel()
         self._grid_info.setWordWrap(True)
         self._grid_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self._grid_info.setMinimumHeight(5 * self.fontMetrics().height())
+        self._grid_info.setMinimumHeight(8 * self.fontMetrics().height())
         lay.addWidget(self._grid_info)
         self._btn_create_grid = QPushButton("Create Grid")
         lay.addWidget(self._btn_create_grid)
@@ -2339,35 +2571,45 @@ class SeismicSurveyDesigner(QMainWindow):
         return note
 
     def _build_template_page(self) -> QWidget:
-        """Placeholder: shows the planned settings, all disabled.
-
-        Plan: each salvo (sources between two rolls) records only into its own
-        template. Fold is then calculate_fold_map() per salvo with that salvo's
-        live receivers, summed on shared bin edges. In the full-fold area:
-          inline fold = receivers per line * receiver spacing / (2 * source line spacing)
-          cross-line fold = receiver lines / 2   (every source shot once)
-        """
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
-        lay.addWidget(self._maintenance_note(
-            "This will set which receivers are live for each shot, and roll them across the "
-            "survey. Until then, the fold map counts every receiver as live for every shot."))
 
-        self._template_group = QGroupBox("Planned settings")
+        about = QLabel("In the field, each shot is recorded only by the <b>live receivers</b> "
+                       "around it: the shot template. The template moves along with the shots. "
+                       "The map shows it for one shot in the middle of the survey.")
+        about.setWordWrap(True)
+        lay.addWidget(about)
+        self._chk_template = QCheckBox("Use a shot template for the fold map")
+        self._chk_template.setToolTip("Off: every receiver is live for every shot, "
+                                      "so the fold is higher than in a real survey")
+        lay.addWidget(self._chk_template)
+
+        self._template_group = QGroupBox("Live Receivers Around a Shot")
         gl = QGridLayout(self._template_group)
-        for row, (label, value) in enumerate([
-                ("Receiver lines in template:", 8), ("Live receivers per line:", 96),
-                ("Roll along (source lines):", 1), ("Roll across (receiver lines):", 1)]):
-            sb = QSpinBox()
-            sb.setRange(1, 10000)
-            sb.setValue(value)
-            gl.addWidget(QLabel(label), row, 0)
+        self._tmpl_along, self._tmpl_across = QDoubleSpinBox(), QDoubleSpinBox()
+        for row, (sb, text, tip) in enumerate([
+                (self._tmpl_along, "Along the lines, ± (m):",
+                 "Largest distance from shot to live receiver along the receiver lines.\n"
+                 "Use a multiple of the distance between source lines."),
+                (self._tmpl_across, "Across the lines, ± (m):",
+                 "Largest distance from shot to live receiver across the receiver lines.\n"
+                 "Use a multiple of the distance between receiver lines.")]):
+            sb.setRange(1.0, 100000.0); sb.setDecimals(1); sb.setSingleStep(100.0)
+            sb.setValue(DEFAULT_TEMPLATE_OFFSET)
+            sb.setKeyboardTracking(False)
+            sb.setToolTip(tip)
+            gl.addWidget(QLabel(text), row, 0)
             gl.addWidget(sb, row, 1)
-        gl.addWidget(QPushButton("Apply Template"), 4, 0, 1, 2)
         self._template_group.setEnabled(False)
         lay.addWidget(self._template_group)
+
+        self._template_info = QLabel()
+        self._template_info.setWordWrap(True)
+        self._template_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._template_info.setMinimumHeight(12 * self.fontMetrics().height())
+        lay.addWidget(self._template_info)
         lay.addStretch()
         return w
 
@@ -2570,6 +2812,9 @@ class SeismicSurveyDesigner(QMainWindow):
         ol.addWidget(self._offset_info)
         lay.addWidget(oc)
 
+        self._live_info = QLabel()
+        self._live_info.setWordWrap(True)
+        lay.addWidget(self._live_info)
         self._btn_calc = QPushButton("Calculate")
         self._btn_calc.setToolTip("Calculates the full fold map and its near, mid and far classes")
         self._btn_calc.setStyleSheet("font-weight:bold; padding:6px;")
@@ -2817,6 +3062,11 @@ class SeismicSurveyDesigner(QMainWindow):
         self._grid_layout_combo.currentIndexChanged.connect(lambda *_: self._update_preview())
         for spin in [self._grid_slant, *self._grid_spins.values()]:
             spin.valueChanged.connect(lambda *_: self._update_preview())
+        self._chk_template.toggled.connect(self._template_group.setEnabled)
+        for signal in [self._chk_template.toggled, self._tmpl_along.valueChanged,
+                       self._tmpl_across.valueChanged]:
+            signal.connect(lambda *_: (self._update_fold_state(), self._update_preview()))
+        self._act_help.triggered.connect(self._on_help_key)
         self._btn_create_grid.clicked.connect(self.on_create_grid)
         self._btn_move_grid.clicked.connect(self.on_move_grid_by)
         self._btn_rotate_grid.clicked.connect(self.on_rotate_grid_by)
@@ -2831,10 +3081,14 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_load_shp.clicked.connect(   self.on_load_shapefile)
         self._btn_clear_shp.clicked.connect(  self.on_clear_shapefiles)
         self._snap_combo.activated.connect(   self.on_set_snap_layer)
-        self._chk_snap.toggled.connect(       self._snap_opts.setVisible)
-        self._chk_snap.clicked.connect(       self._on_snap_clicked)
+        self._chk_snap.toggled.connect(       self._on_snap_toggled)
+        self.canvas.snap_point = self._snap_click
+        self.canvas.snap_path = self._snap_path
+        self._update_snap_note()
         self._btn_load_src.clicked.connect(   self.on_load_source_csv)
+        self._btn_append_src.clicked.connect( lambda: self._load_stations('source', append=True))
         self._btn_load_rec.clicked.connect(   self.on_load_receiver_csv)
+        self._btn_append_rec.clicked.connect( lambda: self._load_stations('receiver', append=True))
         # Display tab
         self._chk_fold.toggled.connect(       self._set_fold_visible)
         self._chk_src.toggled.connect(        self._on_display_toggle)
@@ -2991,9 +3245,6 @@ class SeismicSurveyDesigner(QMainWindow):
 
         # Read settings
         interval = self._src_intv.value() if is_src else self._rec_intv.value()
-        snap_on = self._chk_snap.isChecked()
-        smooth_on = self._chk_smooth.isChecked()
-        max_dist = self._snap_dist.value()
 
         # Line id / starting SP number. Ids continue after the highest existing
         # one, so deleting a line never makes the next line reuse an id.
@@ -3008,26 +3259,25 @@ class SeismicSurveyDesigner(QMainWindow):
 
         # Generate points. Spacing is always measured ALONG the final path so
         # every interval comes out at the set distance (e.g. 25 m).
-        snapped = False
-        if snap_on and self.data.snap_tree is not None:
-            # ROAD: snap the whole traced path onto the shapefile first, then
-            # re-space at the interval along the snapped path. Snapping only
-            # the interval points (the old behaviour) measured spacing along
-            # the drawn sketch, not the road, which distorted it badly.
-            fine = densify_polyline(vertices, step=min(5.0, interval / 5.0))
-            fine_df = pd.DataFrame(fine, columns=['x', 'y'])
-            fine_df = snap_points_to_road(fine_df, self.data.snap_tree,
-                                          self.data.snap_coords, max_dist)
-            path = _dedupe_consecutive(fine_df[['x', 'y']].values).tolist()
-            pts = interpolate_points_along_line(path, interval, start_sp)
-            snapped = True
+        path = self._snap_path(vertices)
+        if path is None:         # not snapping: optionally smooth the hand-drawn line
+            pts = interpolate_points_along_line(
+                smooth_polyline(vertices) if self._chk_smooth.isChecked() else vertices,
+                interval, start_sp)
+            snapped, snap_str = False, "no snap"
+            if self._chk_snap.isChecked():
+                snap_str = "NOT snapped: no snap layer is chosen"
         else:
-            # NON-ROAD: optionally smooth the hand-drawn line, then re-space.
-            verts = smooth_polyline(vertices) if smooth_on else vertices
-            pts = interpolate_points_along_line(verts, interval, start_sp)
-            if snap_on and self.data.snap_tree is None:
-                self._status_lbl.setText(
-                    "Warning: Snap enabled but no snap layer is chosen (Survey Design > Draw)")
+            pts = interpolate_points_along_line(path.tolist(), interval, start_sp)
+            vertices = [tuple(v) for v in path.tolist()]
+            # Honest report: how many stations really are on a road
+            off = self.data.snap_tree.query(pts[['x', 'y']].to_numpy(), k=1, workers=1)[0]
+            on_road = int((off <= SNAP_STEP).sum())
+            snapped = on_road > 0
+            snap_str = ("snapped" if on_road == len(pts) else
+                        f"only {on_road} of {len(pts)} points are on a road; "
+                        "undo and click closer to it" if snapped else
+                        "NOT snapped: no road near your clicks")
 
         if len(pts) == 0:
             QMessageBox.warning(self, "Warning", "Could not generate points from line.")
@@ -3055,7 +3305,6 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas.temp_vertices.clear()
         self.canvas._clear_temp_drawing()
 
-        snap_str = "snapped" if snapped else "no snap"
         self._after_edit(
             f"{label} added — {len(pts)} pts @ {interval:.1f} m  ({snap_str})")
         self._vtx_lbl.setText("Vertices: 0")
@@ -3071,16 +3320,8 @@ class SeismicSurveyDesigner(QMainWindow):
     def on_arb_point_placed(self, x: float, y: float):
         mode = self.canvas.mode
         is_src = (mode == 'source_point')
-        snap_on = self._chk_snap.isChecked()
-        max_dist = self._snap_dist.value()
-
-        if snap_on:
-            if self.data.snap_tree is not None:
-                x, y = snap_single_point(x, y, self.data.snap_tree,
-                                          self.data.snap_coords, max_dist)
-            else:
-                self._status_lbl.setText(
-                    "Warning: Snap enabled but no snap layer is chosen (Survey Design > Draw)")
+        snapped = self._snap_click(x, y)
+        x, y = snapped or (x, y)
 
         if is_src:
             sp = self.data.next_src_sp()
@@ -3393,6 +3634,16 @@ class SeismicSurveyDesigner(QMainWindow):
         if not grid_midpoints_centred(p):
             text += ("<br><span style='color:#b35900'>With these spacings, midpoints are not "
                      "all centred in their bins</span>")
+        # Checks from Vermeer (2012): sections 2.4.2, 2.4.6.2, 4.1.2 and 4.4.8
+        rli, sli = p['rec_line_spacing'], p['src_line_spacing']
+        text += (f"<br>Shortest offset in the worst bin: about {np.hypot(rli, sli):.0f} m "
+                 "(smaller is better for shallow targets)")
+        if abs(sli / p['rec_spacing'] - round(sli / p['rec_spacing'])) > 1e-3:
+            text += ("<br><span style='color:#b35900'>Source lines should be a whole number of "
+                     "receiver spacings apart</span>")
+        if not 0.75 <= rli / sli <= 1.34:
+            text += ("<br><span style='color:#b35900'>Receiver and source lines have very "
+                     "different spacings: shallow fold will be uneven</span>")
         self._grid_info.setText(text)
 
     def on_create_grid(self):
@@ -3579,16 +3830,75 @@ class SeismicSurveyDesigner(QMainWindow):
 
     def _update_preview(self):
         """Refresh the map preview and summary of the open subtab. A preview
-        exists only while Add 3D Grid or Infill Sources is open."""
-        is_open = (self._main_tabs.currentIndex() == TAB_DESIGN
-                   and self._design_box.currentIndex() == SEC_ADD)
-        sub = self._add_tabs.currentIndex() if is_open else None
+        exists only while Add 3D Grid, Infill Sources or Shot template is open."""
+        section = (self._design_box.currentIndex()
+                   if self._main_tabs.currentIndex() == TAB_DESIGN else None)
+        sub = self._add_tabs.currentIndex() if section == SEC_ADD else None
         if sub == SUB_GRID:
             self._update_grid_preview()
         elif sub == SUB_INFILL:
             self._update_infill_preview()
+        elif section == SEC_TEMPLATE:
+            self._update_template_preview()
         elif self.canvas._preview_pts is not None or self.canvas._preview_rec is not None:
             self.canvas.set_preview()
+
+    def _template_settings(self) -> tuple:
+        """live_pairs() setting of the shot template, or () if all receivers are live."""
+        if not self._chk_template.isChecked():
+            return ()
+        return self._tmpl_along.value(), self._tmpl_across.value(), self._fold_direction()[0]
+
+    def _update_template_preview(self):
+        """Show the live receivers of one shot, and what the template means for the
+        newest 3D grid (formulas: Vermeer 2012, table 4.4)."""
+        live = self._template_settings()
+        src, rec = (df[['x', 'y']].to_numpy(dtype=np.float64) for df in
+                    (self.data.all_source_points(), self.data.all_receiver_points()))
+        if not live or not len(src) or not len(rec):
+            self.canvas.set_preview()
+            self._template_info.setText(
+                "Every receiver is live for every shot." if not live else
+                "Add sources and receivers first, for example with <b>Add 3D Grid</b>.")
+            return
+        middle = (src.min(axis=0) + src.max(axis=0)) / 2
+        shot = src[[np.hypot(*(src - middle).T).argmin()]]
+        on = live_pairs(shot, rec, live)[0]
+        self.canvas.set_preview(shot, rec[on])
+        text = f"<b>This shot:</b> {on.sum():,} live receivers"
+
+        def warn(message):
+            return f"<br><span style='color:#b35900'>{message}</span>"
+
+        along, across, direction = live
+        if self._grid_made is None or self._grid_made[1] not in self._grid_ids():
+            text += (f"<br>Receiver lines are taken to run {direction:.0f}° from north. Change it "
+                     "with the bin direction in the Fold Map tab.<br>"
+                     "The expected fold is shown for 3D grids only.")
+            self._template_info.setText(text)
+            return
+        p, grid_id = self._grid_made
+        rli, sli, ri, si = (p[k] for k in ('rec_line_spacing', 'src_line_spacing',
+                                           'rec_spacing', 'src_spacing'))
+        fold_along, fold_across = along / sli, across / rli
+        fold = fold_along * fold_across
+        in_bins = fold * self._bin_spin.value() ** 2 / (ri / 2 * si / 2)
+        text += (f"<br><b>Grid {grid_id}, full template:</b> {2 * across / rli:g} lines × "
+                 f"{2 * along / ri:g} receivers"
+                 f"<br><b>Expected fold:</b> {fold_along:.3g} along × {fold_across:.3g} across = "
+                 f"{fold:.3g} in {ri / 2:g} × {si / 2:g} m bins"
+                 f"<br>That is about <b>{in_bins:.0f}</b> in your "
+                 f"{self._bin_spin.value():g} m bins")
+        for value, step, where in [(along, sli, 'along'), (across, rli, 'across')]:
+            if abs(value / step - round(value / step)) > 1e-3 or value < step - 1e-3:
+                text += warn(f"Uneven fold: make the distance {where} a multiple of {step:g} m")
+        taper = max(along - sli, 0) / 2, max(across - rli, 0) / 2
+        if 2 * taper[0] >= p['length'] or 2 * taper[1] >= p['width']:
+            text += warn("The grid is too small to reach this fold")
+        elif max(taper) > 0:
+            text += (f"<br>Full fold starts about {taper[0]:.0f} m (along) and {taper[1]:.0f} m "
+                     "(across) inside the edge of the grid")
+        self._template_info.setText(text)
 
     def _update_infill_preview(self):
         plan = self._plan_infill()
@@ -3698,6 +4008,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._current_snap = self._snapshot()
         self._fold_snap = self._current_snap     # survey the fold map belongs to
         self._fold_offsets = self._offset_settings()     # offset classes likewise
+        self._fold_template = self._template_settings()  # and the shot template
         self._update_history_buttons()
 
     def _record_edit(self, description: str):
@@ -3829,6 +4140,8 @@ class SeismicSurveyDesigner(QMainWindow):
             self.data.vector_layers.append({'name': name, 'gdf': gdf})
             self._shapefile_paths.append(path)
             self._snap_combo.addItem(name)
+            self._choose_snap_layer()
+            self._update_snap_note()
             names = ", ".join(l['name'] for l in self.data.vector_layers)
             self._shp_label.setText(names)
             self._shp_label.setStyleSheet("color:green;font-size:9pt;")
@@ -3840,41 +4153,73 @@ class SeismicSurveyDesigner(QMainWindow):
     def on_clear_shapefiles(self):
         self.data.vector_layers.clear()
         self._shapefile_paths.clear()
-        self.data.snap_gdf = None
-        self.data.snap_tree = None
-        self.data.snap_coords = None
         self._snap_combo.clear()
         self._snap_combo.addItem("(none)")
+        self._use_snap_layer(None)
         self._shp_label.setText("No shapefiles loaded")
         self._shp_label.setStyleSheet("color:gray;font-size:9pt;")
         self.canvas.redraw_all(self.data)
 
-    def _on_snap_clicked(self, on: bool):
-        """Snapping switched on by hand: with only one shapefile, use it."""
-        if on and self.data.snap_tree is None and self._snap_combo.count() == 2:
+    def _on_snap_toggled(self, on: bool):
+        self._snap_opts.setVisible(on)
+        self._choose_snap_layer()
+        self._update_snap_note()
+        self.canvas._show_snap_ring(None)
+        self.canvas._update_temp_drawing()
+
+    def _choose_snap_layer(self):
+        """Snapping is on but no layer is chosen: take the first shapefile."""
+        if (self._chk_snap.isChecked() and self.data.snap_tree is None
+                and self._snap_combo.count() > 1):
             self._snap_combo.setCurrentIndex(1)
             self.on_set_snap_layer()
 
+    def _update_snap_note(self):
+        """Say in the snap options whether snapping works, and what is missing if not."""
+        if self.data.snap_tree is not None:
+            text = ("Click along the road: the line follows it from click to click. "
+                    "The ring shows where a click will snap.")
+        elif self._snap_combo.count() > 1:
+            text = "⚠ Not snapping yet: choose a snap layer above."
+        else:
+            text = "⚠ Not snapping yet: import a road shapefile in the File tab first."
+        self._snap_note.setText(text)
+        self._snap_note.setStyleSheet("font-size:9pt; color:" + (
+            "gray;" if self.data.snap_tree is not None else "#b35900; font-weight:bold;"))
+
+    def _use_snap_layer(self, gdf):
+        """Snap to *gdf* from now on (None = no snap layer)."""
+        self.data.snap_gdf = gdf
+        (self.data.snap_tree, self.data.snap_coords, self.data.snap_graph,
+         self.data.snap_roads) = build_snap_network(gdf) if gdf is not None else (None,) * 4
+        self._update_snap_note()
+
+    def _snap_tolerance(self) -> float:
+        return max(self._snap_dist.value(), self.canvas._px_to_data(SNAP_PIXELS))
+
+    def _snap_click(self, x: float, y: float):
+        """Place on a road where a click at (x, y) lands, or None if it does not snap."""
+        if not self._chk_snap.isChecked() or self.data.snap_tree is None:
+            return None
+        dist, i = self.data.snap_tree.query([x, y], k=1, workers=1)
+        return tuple(map(float, self.data.snap_coords[i])) if dist <= self._snap_tolerance() else None
+
+    def _snap_path(self, vertices: list):
+        """Path along the roads through *vertices*, or None while snapping is off."""
+        if not self._chk_snap.isChecked() or self.data.snap_tree is None:
+            return None
+        return follow_roads(vertices, self.data.snap_tree, self.data.snap_coords,
+                            self.data.snap_graph, self.data.snap_roads, self._snap_tolerance())
+
     def on_set_snap_layer(self):
-        idx = self._snap_combo.currentIndex()
-        name = self._snap_combo.currentText()
-        if name == "(none)" or not self.data.vector_layers:
-            self.data.snap_gdf = None
-            self.data.snap_tree = None
-            self.data.snap_coords = None
+        i = self._snap_combo.currentIndex() - 1      # "(none)" comes first
+        if 0 <= i < len(self.data.vector_layers):
+            self._use_snap_layer(self.data.vector_layers[i]['gdf'])
+            self._status_lbl.setText(f"Snap layer: {self._snap_combo.currentText()}")
+        else:
+            self._use_snap_layer(None)
             self._status_lbl.setText("Snap layer cleared")
-            self.canvas.redraw_all(self.data)
-            return
-        layer_idx = idx - 1  # offset for "(none)" at index 0
-        if 0 <= layer_idx < len(self.data.vector_layers):
-            gdf = self.data.vector_layers[layer_idx]['gdf']
-            self.data.snap_gdf = gdf
-            tree, coords = build_snap_tree(gdf)
-            self.data.snap_tree = tree
-            self.data.snap_coords = coords
-            n_v = len(coords) if coords is not None else 0
-            self._status_lbl.setText(f"Snap layer: {name}  ({n_v} snap points indexed @ 5 m spacing)")
-            self.canvas.redraw_all(self.data)
+        self.canvas.redraw_all(self.data)
 
     def _load_csv_points(self, path: str) -> pd.DataFrame:
         """Load comma-delimited CSV. Required columns: X, Y. Optional: Z, SP, LINE."""
@@ -3913,36 +4258,66 @@ class SeismicSurveyDesigner(QMainWindow):
         return result
 
     def on_load_source_csv(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load Source CSV", "", "CSV (*.csv *.txt);;All Files (*)")
-        if not path:
-            return
-        try:
-            df = self._load_csv_points(path)
-            self.data.loaded_sources = df
-            self._src_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
-            self._src_csv_lbl.setStyleSheet("color:green;font-size:9pt;")
-            self.canvas.fit_to_data(self.data)
-            self._after_edit(
-                f"Source CSV loaded: {len(df)} points from {os.path.basename(path)}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load source CSV:\n{e}")
+        self._load_stations('source')
 
     def on_load_receiver_csv(self):
+        self._load_stations('receiver')
+
+    def _load_stations(self, kind: str, append: bool = False):
+        """Load source or receiver stations from a CSV, in place of the loaded
+        ones or added to them (*append*)."""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Receiver CSV", "", "CSV (*.csv *.txt);;All Files (*)")
+            self, f"{'Append' if append else 'Load'} {kind.capitalize()} CSV", "",
+            "CSV (*.csv *.txt);;All Files (*)")
         if not path:
             return
+        name, attr = os.path.basename(path), f'loaded_{kind}s'
+        label = self._src_csv_lbl if kind == 'source' else self._rec_csv_lbl
         try:
             df = self._load_csv_points(path)
-            self.data.loaded_receivers = df
-            self._rec_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
-            self._rec_csv_lbl.setStyleSheet("color:green;font-size:9pt;")
-            self.canvas.fit_to_data(self.data)
-            self._after_edit(
-                f"Receiver CSV loaded: {len(df)} points from {os.path.basename(path)}")
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load receiver CSV:\n{e}")
+            QMessageBox.critical(self, "Error", f"Failed to load {kind} CSV:\n{e}")
+            return
+        old = getattr(self.data, attr)
+        files, notes = name, []
+        if append and old is not None and len(old):
+            # The same station twice would count double in the fold
+            twice = df[['x', 'y']].round(2).apply(tuple, axis=1).isin(
+                set(old[['x', 'y']].round(2).itertuples(index=False, name=None))).to_numpy()
+            if twice.any():
+                answer = QMessageBox.question(
+                    self, "Append CSV",
+                    f"{twice.sum()} of the {len(df)} stations in {name} are at the same place as "
+                    f"{kind}s that are already loaded. Leave them out?\n\n"
+                    "Choose No to add them anyway; they then count double in the fold.",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+                if answer not in (QMessageBox.Yes, QMessageBox.No):
+                    return
+                if answer == QMessageBox.Yes:
+                    df = df[~twice]
+                    notes.append(f"{twice.sum()} already loaded, left out")
+            if not len(df):
+                self._status_lbl.setText(f"Nothing added: all stations of {name} are already loaded")
+                return
+            # Line 1 of this file is not line 1 of the other: keep them apart, or
+            # Delete Line and Infill would treat them as one line
+            have, new = _loaded_line_values(old), _loaded_line_values(df)
+            if np.isin(new, have).any():
+                shift = 1000 * (int(max(have.max() - new.min(), 0)) // 1000 + 1)
+                df = df.assign(line=new + shift)
+                notes.append(f"its line numbers were already used, so {shift} was added to them")
+            n_new = len(df)
+            df = pd.concat([old, df], ignore_index=True)
+            files = f"{label.text().rsplit('  (', 1)[0]} + {name}"
+            msg = f"{n_new} {kind}s added from {name}, {len(df)} in total"
+        else:
+            msg = f"{kind.capitalize()} CSV loaded: {len(df)} points from {name}"
+        setattr(self.data, attr, df)
+        label.setText(f"{files}  ({len(df)} pts)")
+        label.setStyleSheet("color:green;font-size:9pt;")
+        self._show_stations(sources=kind == 'source', receivers=kind == 'receiver')
+        self.canvas.fit_to_data(self.data)
+        self._after_edit(msg + (f"  ({'; '.join(notes)})" if notes else ""))
 
     def on_zoom_out_full(self):
         self.canvas.fit_to_data(self.data)
@@ -4053,7 +4428,8 @@ class SeismicSurveyDesigner(QMainWindow):
             self._current_snap is not self._fold_snap
             or self._bin_spin.value() != self.data.fold_bin_size
             or bin_turn(self._fold_direction()[0]) != self.data.fold_turn
-            or self._offset_settings() != self._fold_offsets)
+            or self._offset_settings() != self._fold_offsets
+            or self._template_settings() != self._fold_template)
 
     def _offset_settings(self) -> tuple:
         """(near, far min, far max) typed by the user, or () for automatic classes."""
@@ -4073,6 +4449,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._fold_dir_info.setText(f"Direction from grid {grid_id}" if grid_id else
                                     "No 3D grid: bins run north-south" if auto else
                                     "Direction typed by you")
+        live = self._template_settings()
+        self._live_info.setText(
+            f"Shot template: ±{live[0]:g} m along, ±{live[1]:g} m across the receiver lines" if live
+            else "No shot template: every receiver is live for every shot, so the fold is higher "
+                 "than in a real survey. Set one in Survey Design.")
+        self._live_info.setStyleSheet("font-size:9pt; color:" + ("gray;" if live else "#b35900;"))
         limits = self.data.offset_thresholds
         self._offset_info.setText(
             "Last result: near < {0:.0f} m, mid {0:.0f}–{1:.0f} m, far {1:.0f}–{2:.0f} m"
@@ -4116,6 +4498,9 @@ class SeismicSurveyDesigner(QMainWindow):
         if turn:
             src_xy, rec_xy = (rotate_clockwise(q, -turn, (0, 0)) for q in (src_xy, rec_xy))
 
+        template = self._template_settings()
+        live = (*template[:2], template[2] - turn) if template else None
+
         self._status_lbl.setText(
             f"Calculating fold map…  "
             f"({len(src_xy)} src × {len(rec_xy)} rec = {n_pairs:,} pairs,  bin={bin_size:.0f} m)")
@@ -4123,18 +4508,26 @@ class SeismicSurveyDesigner(QMainWindow):
 
         try:
             fold, x_edges, y_edges = calculate_fold_map(
-                src_xy, rec_xy, bin_size, nudge=0.001 if turn else 0.0)
+                src_xy, rec_xy, bin_size, nudge=0.001 if turn else 0.0, live=live)
+            if not fold.any():
+                self._status_lbl.setText("Fold map not calculated: no receiver is live")
+                QMessageBox.warning(self, "Warning",
+                                    "No receiver is live for any source. Make the shot template "
+                                    "larger (Survey Design > Shot template / swath).")
+                return
             self.data.fold_full = fold
             self.data.fold_turn = turn
             self._fold_snap = self._current_snap
             self._fold_offsets = offsets
+            self._fold_template = template
             self.data.fold_x_edges = x_edges
             self.data.fold_y_edges = y_edges
 
             near_t, far_t, far_max_t = offsets or (None, None, None)
             fn, fm, ff, nmax, fmin, fmax = calculate_offset_fold_maps(
                 src_xy, rec_xy, x_edges, y_edges, mode='manual' if offsets else 'auto',
-                near_threshold=near_t, far_threshold=far_t, far_max=far_max_t)
+                near_threshold=near_t, far_threshold=far_t, far_max=far_max_t,
+                live=live)
             self.data.fold_near, self.data.fold_mid, self.data.fold_far = fn, fm, ff
             self.data.offset_thresholds = (nmax, fmin, fmax)
             self._mark_fold_visible(True)
@@ -4430,6 +4823,8 @@ class SeismicSurveyDesigner(QMainWindow):
                 f"FOLD MAP  (bin = {self.data.fold_bin_size:.0f} m)",
                 *(["  ** OUT OF DATE: recalculate **"] if self._fold_is_stale() else []),
                 f"  Direction   : {90 + self.data.fold_turn:>8.1f} deg",
+                "  Live        : " + ("{0:g} x {1:g} m".format(*self._fold_template)
+                                      if self._fold_template else "all receivers"),
                 f"  Min fold    : {s['fold_min']:>8d}",
                 f"  Max fold    : {s['fold_max']:>8d}",
                 f"  Mean fold   : {s['fold_mean']:>8.2f}",
@@ -4581,6 +4976,9 @@ class SeismicSurveyDesigner(QMainWindow):
             'fold_auto_direction': self._chk_fold_auto.isChecked(),
             'fold_direction':      self._fold_dir.value(),
             'fold_stale':          self._fold_is_stale(),
+            'template_on':         self._chk_template.isChecked(),
+            'template_along':      self._tmpl_along.value(),
+            'template_across':     self._tmpl_across.value(),
             'fold_near':           self.data.fold_near,
             'fold_mid':            self.data.fold_mid,
             'fold_far':            self.data.fold_far,
@@ -4723,10 +5121,7 @@ class SeismicSurveyDesigner(QMainWindow):
                     layer_idx = i - 1
                     if 0 <= layer_idx < len(self.data.vector_layers):
                         gdf = self.data.vector_layers[layer_idx]['gdf']
-                        self.data.snap_gdf = gdf
-                        tree, coords = build_snap_tree(gdf)
-                        self.data.snap_tree = tree
-                        self.data.snap_coords = coords
+                        self._use_snap_layer(gdf)
                     break
 
         # --- CSV survey points ---
@@ -4840,7 +5235,11 @@ class SeismicSurveyDesigner(QMainWindow):
                           (self._far_max_spin, 'far_max_threshold')]:
             if key in state:
                 spin.setValue(state[key])
+        self._tmpl_along.setValue(state.get('template_along', DEFAULT_TEMPLATE_OFFSET))
+        self._tmpl_across.setValue(state.get('template_across', DEFAULT_TEMPLATE_OFFSET))
+        self._chk_template.setChecked(state.get('template_on', False))
         self._fold_offsets = self._offset_settings()
+        self._fold_template = self._template_settings()
 
         # --- Canvas display flags ---
         self.canvas._show_sources   = state.get('show_sources', True)
