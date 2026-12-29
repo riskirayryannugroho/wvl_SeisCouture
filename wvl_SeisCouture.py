@@ -26,7 +26,10 @@ import geopandas as gpd
 import rasterio
 import rasterio.enums
 import rasterio.windows
+import shapely
 from shapely.geometry import LineString
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 import matplotlib
@@ -81,6 +84,7 @@ MODE_SECTION = {'delete_point': (SEC_DELETE, None), 'delete_line': (SEC_DELETE, 
                 'grid_area': (SEC_ADD, SUB_GRID), 'move_grid': (SEC_ADD, SUB_GRID),
                 'rotate_grid': (SEC_ADD, SUB_GRID)}      # others: SEC_ADD, SUB_DRAW
 HOVER_MODES = ('delete_point', 'delete_line', 'delete_grid')   # highlight what a click deletes
+DRAW_MODES = ('source_line', 'receiver_line', 'source_point', 'receiver_point')
 RECT_MODES = ('delete_rect', 'grid_area')     # modes that drag a rectangle
 NAV_MODES = ('pan', 'zoom_box')     # modes that move the view, not the survey
 
@@ -96,6 +100,9 @@ FOLD_CMAPS = [("Rainbow (jet)", 'jet'), ("Rainbow, smoother (turbo)", 'turbo'),
               ("Yellow → red", 'YlOrRd'), ("Yellow → blue", 'YlGnBu'),
               ("Red → green", 'RdYlGn'), ("Grey", 'Greys'),
               ("Custom colours…", CUSTOM_CMAP)]
+SNAP_STEP = 5.0         # metres between the points a road is sampled at
+SNAP_PIXELS = 15        # a click this close to a road on screen always snaps
+ROAD_GAP = 10.0         # a road ending this close to another one is joined to it (m)
 MAX_GRID_STATIONS = 100_000
 # 3D grid layouts: (label, source line slant in degrees away from orthogonal; None = typed)
 GRID_LAYOUTS = [("Orthogonal (90° crossing)", 0.0),
@@ -140,6 +147,8 @@ class SurveyData:
         self.snap_gdf = None
         self.snap_tree = None
         self.snap_coords = None             # np.ndarray (N,2)
+        self.snap_graph = None              # road network between snap_coords
+        self.snap_roads = None              # stretch of road each of them is on
 
         # Loaded CSV survey points
         self.loaded_sources: Optional[pd.DataFrame] = None
@@ -353,81 +362,140 @@ def _dedupe_consecutive(coords: np.ndarray, tol: float = 1e-6) -> np.ndarray:
     return np.array(keep, dtype=np.float64)
 
 
-def build_snap_tree(snap_gdf: gpd.GeoDataFrame, densify_interval: float = 5.0):
-    """Build a cKDTree from densified points along shapefile geometries.
+def build_snap_network(snap_gdf: gpd.GeoDataFrame, step: float = SNAP_STEP) -> tuple:
+    """Turn the shapes of a layer into (tree, coords, graph, roads) for snapping.
 
-    Rather than using only existing vertices (which may be hundreds of metres
-    apart), each line/polygon ring is sampled every *densify_interval* metres so
-    that snap works for any point close to the line, not just near a vertex.
+    *coords* holds the original vertices plus extra points, at most *step* metres
+    apart, so any place along a road can be snapped to. *graph* links neighbouring
+    points with their distance; *roads* numbers the stretch of road each point is on
+    (-1 = none). Roads are joined where they cross, and where one
+    ends within ROAD_GAP of another, so a route can turn from road to road.
+    Point shapes can be snapped to, but have no links. Returns four times
+    None if there is nothing to snap to.
     """
-    coords_list = []
-    for geom in snap_gdf.geometry:
-        if geom is None:
-            continue
-        gtype = geom.geom_type
+    shapes = shapely.get_parts(np.array([g for g in snap_gdf.geometry
+                                         if g is not None and not g.is_empty], dtype=object))
+    kind = shapely.get_type_id(shapes)
+    polygons = shapes[kind == 3]
+    lines = np.concatenate([shapes[(kind == 1) | (kind == 2)], shapely.get_rings(polygons)])
+    points = shapely.get_coordinates(shapes[kind == 0])
 
-        # Collect individual line-like objects
-        if gtype == 'Point':
-            coords_list.append((geom.x, geom.y))
-            continue
-        elif gtype == 'LineString':
-            lines = [geom]
-        elif gtype == 'MultiLineString':
-            lines = list(geom.geoms)
-        elif gtype == 'Polygon':
-            lines = [geom.exterior] + list(geom.interiors)
-        elif gtype == 'MultiPolygon':
-            lines = []
-            for g in geom.geoms:
-                lines.append(g.exterior)
-                lines.extend(g.interiors)
+    # Cut the roads where they cross, then sample them
+    if len(lines):
+        lines = shapely.get_parts(shapely.node(shapely.multilinestrings(
+            [shapely.linestrings(shapely.get_coordinates(q)) for q in lines])))
+        xy, road = shapely.get_coordinates(shapely.segmentize(lines, step), return_index=True)
+    else:
+        xy, road = np.empty((0, 2)), np.empty(0, dtype=int)
+    if len(xy) + len(points) == 0:
+        return None, None, None, None
+
+    _, first, node = np.unique(np.round(np.vstack([xy, points]), 2), axis=0,
+                               return_index=True, return_inverse=True)
+    node = node.ravel()
+    coords = np.vstack([xy, points])[first]
+    tree = cKDTree(coords)
+    if not len(xy):
+        return tree, coords, None, None
+
+    same = road[1:] == road[:-1]
+    a, b = node[:len(xy) - 1][same], node[1:len(xy)][same]
+    a, b = a[a != b], b[a != b]
+    # Join loose road ends to another road close by
+    loose = np.flatnonzero(np.bincount(np.concatenate([a, b]), minlength=len(coords)) == 1)
+    road_of = np.full(len(coords), -1)
+    road_of[node[:len(xy)]] = road
+    joins = []
+    for end, near in zip(loose, tree.query_ball_point(coords[loose], ROAD_GAP, workers=1)):
+        near = [k for k in near if road_of[k] not in (-1, road_of[end])]
+        if near:
+            joins.append((end, min(near, key=lambda k: np.hypot(*(coords[k] - coords[end])))))
+    if joins:
+        a, b = (np.concatenate([q, extra]) for q, extra in zip((a, b), np.array(joins).T))
+    # One entry per pair: the matrix would add up repeated ones
+    a, b = np.unique(np.sort(np.column_stack([a, b]), axis=1), axis=0).T
+    length = np.hypot(*(coords[a] - coords[b]).T)
+    graph = coo_matrix((length, (a, b)), shape=(len(coords),) * 2).tocsr()
+    return tree, coords, graph, road_of
+
+
+def follow_roads(vertices: list, tree, coords: np.ndarray, graph, roads,
+                 max_dist: float) -> np.ndarray:
+    """Path through the clicked *vertices* that follows the roads between them.
+
+    A click within *max_dist* of a road moves onto it, and the path runs along the
+    roads from each such click to the next. Where several roads are that close, the
+    one that gives the most direct route wins, unless the click was clearly on
+    another. A click farther away stays where it is, joined by straight lines. If two
+    clicks lie on roads that do not connect, the straight line between them is
+    snapped wherever a road is close enough.
+    """
+    clicks = np.asarray(vertices, dtype=np.float64).reshape(-1, 2)
+
+    # Road points each click may move to: the nearest one of every road close by
+    options = []
+    for click in clicks:
+        dist, k = tree.query(click, k=1, workers=1)      # workers=1 required on Windows
+        near = [int(k)] if dist <= max_dist else []
+        if near and graph is not None:
+            close = np.array(tree.query_ball_point(click, max_dist, workers=1))
+            close = close[np.argsort(np.hypot(*(coords[close] - click).T), kind='stable')]
+            near = close[np.sort(np.unique(roads[close], return_index=True)[1])][:6].tolist()
+        options.append(near)
+
+    def away(i):         # moving a click costs more than a detour of the same length
+        return 3 * np.hypot(*(coords[options[i]] - clicks[i]).T) if options[i] else np.zeros(1)
+
+    # Cheapest way to each option of each click, coming from the options of the one before
+    cost, steps = away(0), []
+    for i in range(len(clicks) - 1):
+        a, b = options[i], options[i + 1]
+        straight = float(np.hypot(*(clicks[i + 1] - clicks[i])))
+        limit = 3 * straight + 200 + 6 * max_dist        # a longer detour is no route
+        length = np.full((max(len(a), 1), max(len(b), 1)), limit)
+        before = None
+        if a and b and graph is not None:
+            found, before = dijkstra(graph, directed=False, indices=a, limit=limit,
+                                     return_predecessors=True)
+            length = np.minimum(found[:, b], limit)
+        total = cost[:, None] + length
+        steps.append((total.argmin(axis=0), length < limit, before))
+        cost = total.min(axis=0) + away(i + 1)
+
+    # Walk back from the last click to find the choice made at each click
+    pick = [int(cost.argmin())]
+    for came_from, _, _ in steps[::-1]:
+        pick.append(int(came_from[pick[-1]]))
+    pick.reverse()
+    ends = np.array([coords[o[p]] if o else c for o, p, c in zip(options, pick, clicks)])
+
+    path = [ends[:1]]
+    last = None                      # road points of the previous stretch, if it followed roads
+    for i, (_, connected, before) in enumerate(steps):
+        route = None
+        if connected[pick[i], pick[i + 1]]:
+            route = [options[i + 1][pick[i + 1]]]
+            while route[-1] != options[i][pick[i]]:
+                route.append(int(before[pick[i], route[-1]]))
+            route.reverse()
+            # A click just beside a junction lands on the side road: leave out that
+            # short way in and back
+            if last:
+                n = 0
+                while n + 1 < min(len(last), len(route)) and last[-2 - n] == route[n + 1]:
+                    n += 1
+                if n and np.hypot(*np.diff(coords[route[:n + 1]], axis=0).T).sum() <= max_dist:
+                    path[-1] = path[-1][:-n]
+                    route = route[n:]
+            path.append(coords[route])
+        elif options[i] and options[i + 1]:
+            fine = densify_polyline([ends[i], ends[i + 1]], SNAP_STEP)
+            d, k = tree.query(fine, k=1, workers=1)
+            path.append(np.where((d <= max_dist)[:, None], coords[k], fine))
         else:
-            continue
-
-        # Densify each line by sampling every densify_interval metres
-        for line in lines:
-            total = line.length
-            if total < 1e-6:
-                coords_list.extend(line.coords)
-                continue
-            dists = np.arange(0.0, total + densify_interval * 0.5, densify_interval)
-            for d in dists:
-                pt = line.interpolate(min(d, total))
-                coords_list.append((pt.x, pt.y))
-
-    if not coords_list:
-        return None, None
-    coords_array = np.array(coords_list, dtype=np.float64)
-    return cKDTree(coords_array), coords_array
-
-
-def snap_points_to_road(points_df: pd.DataFrame, snap_tree,
-                         snap_coords: np.ndarray,
-                         max_snap_dist: float = 50.0) -> pd.DataFrame:
-    """Snap each point to the nearest road vertex within max_snap_dist."""
-    if snap_tree is None or len(points_df) == 0:
-        return points_df
-    pts = points_df[['x', 'y']].values.astype(np.float64)
-    dists, idxs = snap_tree.query(pts, k=1, workers=1)  # workers=1 required on Windows
-    result = points_df.copy()
-    mask = dists <= max_snap_dist
-    if mask.any():
-        result.loc[mask, 'x'] = snap_coords[idxs[mask], 0]
-        result.loc[mask, 'y'] = snap_coords[idxs[mask], 1]
-    return result
-
-
-def snap_single_point(x: float, y: float, snap_tree,
-                       snap_coords: np.ndarray,
-                       max_snap_dist: float = 50.0):
-    """Snap a single coordinate. Returns (snapped_x, snapped_y)."""
-    if snap_tree is None:
-        return x, y
-    pt = np.array([[x, y]], dtype=np.float64)
-    dist, idx = snap_tree.query(pt, k=1, workers=1)
-    if dist[0] <= max_snap_dist:
-        return float(snap_coords[idx[0], 0]), float(snap_coords[idx[0], 1])
-    return x, y
+            path.append(ends[i:i + 2])
+        last = route
+    return _dedupe_consecutive(np.vstack(path))
 
 
 # ============================================================
@@ -977,6 +1045,11 @@ class MapCanvas(FigureCanvasQTAgg):
         self._rect_start = None
         self._rect_patch = None
 
+        # Snapping while drawing, set by the main window
+        self.snap_point = lambda x, y: None      # -> (x, y) on a road, or None
+        self.snap_path = lambda vertices: None   # -> (N, 2) path along the roads, or None
+        self._snap_ring = None                   # shows where a click will snap
+
         # move_grid / rotate_grid drag state
         self._move_from = None       # (x, y) of the press
         self._move_delta = (0.0, 0.0)
@@ -1045,6 +1118,7 @@ class MapCanvas(FigureCanvasQTAgg):
             self._clear_temp_drawing()
         self._clear_rect_drag()
         self._clear_move_drag()
+        self._show_snap_ring(None)
         # Clear hover highlight when leaving delete mode
         if mode not in HOVER_MODES:
             self._clear_hover_marker()
@@ -1183,6 +1257,8 @@ class MapCanvas(FigureCanvasQTAgg):
             self.mouse_moved.emit(event.xdata, event.ydata)
             if self.mode in HOVER_MODES:
                 self._update_hover_marker(event.xdata, event.ydata)
+            elif self.mode in DRAW_MODES:
+                self._show_snap_ring(self.snap_point(event.xdata, event.ydata))
             elif self._move_from is not None:
                 self._drag_move(event.xdata, event.ydata)
             elif self.mode in RECT_MODES and self._rect_start is not None:
@@ -1222,8 +1298,30 @@ class MapCanvas(FigureCanvasQTAgg):
         if len(xs) > 1:
             self._temp_line, = self.ax.plot(xs, ys, '--', color=color,
                                              lw=1.5, alpha=0.75, zorder=20)
+        path = self.snap_path(verts) if self.mode in ('source_line', 'receiver_line') else None
+        if path is not None and len(path):
+            if self._temp_line is not None:
+                self._temp_line.set_data(path[:, 0], path[:, 1])
+                self._temp_line.set(linestyle='-', lw=2.5)
+            xs, ys = zip(*[path[np.hypot(*(path - v).T).argmin()] for v in verts])
         self._temp_scatter = self.ax.scatter(xs, ys, c=color, s=25,
                                               zorder=21, marker='o')
+        self.draw_idle()
+
+    def _show_snap_ring(self, at):
+        """Mark the place on the road where a click will snap (None = hide)."""
+        now = None if self._snap_ring is None else tuple(self._snap_ring.get_offsets()[0])
+        if at == now:
+            return
+        if self._snap_ring is not None:
+            try:
+                self._snap_ring.remove()
+            except Exception:
+                pass
+            self._snap_ring = None
+        if at is not None:
+            self._snap_ring = self.ax.scatter([at[0]], [at[1]], s=130, facecolors='none',
+                                              edgecolors='magenta', linewidths=2, zorder=24)
         self.draw_idle()
 
     def _clear_temp_drawing(self):
@@ -1399,6 +1497,7 @@ class MapCanvas(FigureCanvasQTAgg):
         # --- 10. Infill preview, in-progress rubber-band ---
         self._preview_artists = []       # cleared with the axes
         self._move_ghost = None
+        self._snap_ring = None
         self._draw_preview()
         self._update_temp_drawing()
 
@@ -2025,14 +2124,24 @@ class SeismicSurveyDesigner(QMainWindow):
         gl.addWidget(self._shp_label)
 
         self._btn_load_src = QPushButton("Load Source CSV")
-        gl.addWidget(self._btn_load_src)
+        self._btn_load_src.setToolTip("Replaces the sources loaded from CSV before")
+        self._btn_append_src = QPushButton("Append")
+        self._btn_append_src.setToolTip("Add the stations of another CSV to the ones already loaded")
+        row = QHBoxLayout()
+        row.addWidget(self._btn_load_src, 1); row.addWidget(self._btn_append_src)
+        gl.addLayout(row)
         self._src_csv_lbl = QLabel("No source CSV loaded")
         self._src_csv_lbl.setWordWrap(True)
         self._src_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
         gl.addWidget(self._src_csv_lbl)
 
         self._btn_load_rec = QPushButton("Load Receiver CSV")
-        gl.addWidget(self._btn_load_rec)
+        self._btn_load_rec.setToolTip("Replaces the receivers loaded from CSV before")
+        self._btn_append_rec = QPushButton("Append")
+        self._btn_append_rec.setToolTip("Add the stations of another CSV to the ones already loaded")
+        row = QHBoxLayout()
+        row.addWidget(self._btn_load_rec, 1); row.addWidget(self._btn_append_rec)
+        gl.addLayout(row)
         self._rec_csv_lbl = QLabel("No receiver CSV loaded")
         self._rec_csv_lbl.setWordWrap(True)
         self._rec_csv_lbl.setStyleSheet("color:gray;font-size:9pt;")
@@ -2217,10 +2326,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._snap_dist.setValue(DEFAULT_SNAP_DIST)
         self._snap_dist.setSingleStep(10.0); self._snap_dist.setDecimals(1)
         so.addWidget(self._snap_dist, 1, 1)
-        hint = QLabel("Import the road shapefile in the File tab first.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:gray;font-size:9pt;")
-        so.addWidget(hint, 2, 0, 1, 2)
+        self._snap_dist.setToolTip(
+            "How far from a road a click may be and still snap to it.\n"
+            f"When zoomed out, a click within {SNAP_PIXELS} pixels of a road always snaps.")
+        self._snap_note = QLabel()
+        self._snap_note.setWordWrap(True)
+        so.addWidget(self._snap_note, 2, 0, 1, 2)
         self._snap_opts.setVisible(False)
         sl.addWidget(self._snap_opts)
         lay.addWidget(snap)
@@ -2831,10 +2942,14 @@ class SeismicSurveyDesigner(QMainWindow):
         self._btn_load_shp.clicked.connect(   self.on_load_shapefile)
         self._btn_clear_shp.clicked.connect(  self.on_clear_shapefiles)
         self._snap_combo.activated.connect(   self.on_set_snap_layer)
-        self._chk_snap.toggled.connect(       self._snap_opts.setVisible)
-        self._chk_snap.clicked.connect(       self._on_snap_clicked)
+        self._chk_snap.toggled.connect(       self._on_snap_toggled)
+        self.canvas.snap_point = self._snap_click
+        self.canvas.snap_path = self._snap_path
+        self._update_snap_note()
         self._btn_load_src.clicked.connect(   self.on_load_source_csv)
+        self._btn_append_src.clicked.connect( lambda: self._load_stations('source', append=True))
         self._btn_load_rec.clicked.connect(   self.on_load_receiver_csv)
+        self._btn_append_rec.clicked.connect( lambda: self._load_stations('receiver', append=True))
         # Display tab
         self._chk_fold.toggled.connect(       self._set_fold_visible)
         self._chk_src.toggled.connect(        self._on_display_toggle)
@@ -2991,9 +3106,6 @@ class SeismicSurveyDesigner(QMainWindow):
 
         # Read settings
         interval = self._src_intv.value() if is_src else self._rec_intv.value()
-        snap_on = self._chk_snap.isChecked()
-        smooth_on = self._chk_smooth.isChecked()
-        max_dist = self._snap_dist.value()
 
         # Line id / starting SP number. Ids continue after the highest existing
         # one, so deleting a line never makes the next line reuse an id.
@@ -3008,26 +3120,25 @@ class SeismicSurveyDesigner(QMainWindow):
 
         # Generate points. Spacing is always measured ALONG the final path so
         # every interval comes out at the set distance (e.g. 25 m).
-        snapped = False
-        if snap_on and self.data.snap_tree is not None:
-            # ROAD: snap the whole traced path onto the shapefile first, then
-            # re-space at the interval along the snapped path. Snapping only
-            # the interval points (the old behaviour) measured spacing along
-            # the drawn sketch, not the road, which distorted it badly.
-            fine = densify_polyline(vertices, step=min(5.0, interval / 5.0))
-            fine_df = pd.DataFrame(fine, columns=['x', 'y'])
-            fine_df = snap_points_to_road(fine_df, self.data.snap_tree,
-                                          self.data.snap_coords, max_dist)
-            path = _dedupe_consecutive(fine_df[['x', 'y']].values).tolist()
-            pts = interpolate_points_along_line(path, interval, start_sp)
-            snapped = True
+        path = self._snap_path(vertices)
+        if path is None:         # not snapping: optionally smooth the hand-drawn line
+            pts = interpolate_points_along_line(
+                smooth_polyline(vertices) if self._chk_smooth.isChecked() else vertices,
+                interval, start_sp)
+            snapped, snap_str = False, "no snap"
+            if self._chk_snap.isChecked():
+                snap_str = "NOT snapped: no snap layer is chosen"
         else:
-            # NON-ROAD: optionally smooth the hand-drawn line, then re-space.
-            verts = smooth_polyline(vertices) if smooth_on else vertices
-            pts = interpolate_points_along_line(verts, interval, start_sp)
-            if snap_on and self.data.snap_tree is None:
-                self._status_lbl.setText(
-                    "Warning: Snap enabled but no snap layer is chosen (Survey Design > Draw)")
+            pts = interpolate_points_along_line(path.tolist(), interval, start_sp)
+            vertices = [tuple(v) for v in path.tolist()]
+            # Honest report: how many stations really are on a road
+            off = self.data.snap_tree.query(pts[['x', 'y']].to_numpy(), k=1, workers=1)[0]
+            on_road = int((off <= SNAP_STEP).sum())
+            snapped = on_road > 0
+            snap_str = ("snapped" if on_road == len(pts) else
+                        f"only {on_road} of {len(pts)} points are on a road; "
+                        "undo and click closer to it" if snapped else
+                        "NOT snapped: no road near your clicks")
 
         if len(pts) == 0:
             QMessageBox.warning(self, "Warning", "Could not generate points from line.")
@@ -3055,7 +3166,6 @@ class SeismicSurveyDesigner(QMainWindow):
         self.canvas.temp_vertices.clear()
         self.canvas._clear_temp_drawing()
 
-        snap_str = "snapped" if snapped else "no snap"
         self._after_edit(
             f"{label} added — {len(pts)} pts @ {interval:.1f} m  ({snap_str})")
         self._vtx_lbl.setText("Vertices: 0")
@@ -3071,16 +3181,8 @@ class SeismicSurveyDesigner(QMainWindow):
     def on_arb_point_placed(self, x: float, y: float):
         mode = self.canvas.mode
         is_src = (mode == 'source_point')
-        snap_on = self._chk_snap.isChecked()
-        max_dist = self._snap_dist.value()
-
-        if snap_on:
-            if self.data.snap_tree is not None:
-                x, y = snap_single_point(x, y, self.data.snap_tree,
-                                          self.data.snap_coords, max_dist)
-            else:
-                self._status_lbl.setText(
-                    "Warning: Snap enabled but no snap layer is chosen (Survey Design > Draw)")
+        snapped = self._snap_click(x, y)
+        x, y = snapped or (x, y)
 
         if is_src:
             sp = self.data.next_src_sp()
@@ -3829,6 +3931,8 @@ class SeismicSurveyDesigner(QMainWindow):
             self.data.vector_layers.append({'name': name, 'gdf': gdf})
             self._shapefile_paths.append(path)
             self._snap_combo.addItem(name)
+            self._choose_snap_layer()
+            self._update_snap_note()
             names = ", ".join(l['name'] for l in self.data.vector_layers)
             self._shp_label.setText(names)
             self._shp_label.setStyleSheet("color:green;font-size:9pt;")
@@ -3840,41 +3944,73 @@ class SeismicSurveyDesigner(QMainWindow):
     def on_clear_shapefiles(self):
         self.data.vector_layers.clear()
         self._shapefile_paths.clear()
-        self.data.snap_gdf = None
-        self.data.snap_tree = None
-        self.data.snap_coords = None
         self._snap_combo.clear()
         self._snap_combo.addItem("(none)")
+        self._use_snap_layer(None)
         self._shp_label.setText("No shapefiles loaded")
         self._shp_label.setStyleSheet("color:gray;font-size:9pt;")
         self.canvas.redraw_all(self.data)
 
-    def _on_snap_clicked(self, on: bool):
-        """Snapping switched on by hand: with only one shapefile, use it."""
-        if on and self.data.snap_tree is None and self._snap_combo.count() == 2:
+    def _on_snap_toggled(self, on: bool):
+        self._snap_opts.setVisible(on)
+        self._choose_snap_layer()
+        self._update_snap_note()
+        self.canvas._show_snap_ring(None)
+        self.canvas._update_temp_drawing()
+
+    def _choose_snap_layer(self):
+        """Snapping is on but no layer is chosen: take the first shapefile."""
+        if (self._chk_snap.isChecked() and self.data.snap_tree is None
+                and self._snap_combo.count() > 1):
             self._snap_combo.setCurrentIndex(1)
             self.on_set_snap_layer()
 
+    def _update_snap_note(self):
+        """Say in the snap options whether snapping works, and what is missing if not."""
+        if self.data.snap_tree is not None:
+            text = ("Click along the road: the line follows it from click to click. "
+                    "The ring shows where a click will snap.")
+        elif self._snap_combo.count() > 1:
+            text = "⚠ Not snapping yet: choose a snap layer above."
+        else:
+            text = "⚠ Not snapping yet: import a road shapefile in the File tab first."
+        self._snap_note.setText(text)
+        self._snap_note.setStyleSheet("font-size:9pt; color:" + (
+            "gray;" if self.data.snap_tree is not None else "#b35900; font-weight:bold;"))
+
+    def _use_snap_layer(self, gdf):
+        """Snap to *gdf* from now on (None = no snap layer)."""
+        self.data.snap_gdf = gdf
+        (self.data.snap_tree, self.data.snap_coords, self.data.snap_graph,
+         self.data.snap_roads) = build_snap_network(gdf) if gdf is not None else (None,) * 4
+        self._update_snap_note()
+
+    def _snap_tolerance(self) -> float:
+        return max(self._snap_dist.value(), self.canvas._px_to_data(SNAP_PIXELS))
+
+    def _snap_click(self, x: float, y: float):
+        """Place on a road where a click at (x, y) lands, or None if it does not snap."""
+        if not self._chk_snap.isChecked() or self.data.snap_tree is None:
+            return None
+        dist, i = self.data.snap_tree.query([x, y], k=1, workers=1)
+        return tuple(map(float, self.data.snap_coords[i])) if dist <= self._snap_tolerance() else None
+
+    def _snap_path(self, vertices: list):
+        """Path along the roads through *vertices*, or None while snapping is off."""
+        if not self._chk_snap.isChecked() or self.data.snap_tree is None:
+            return None
+        return follow_roads(vertices, self.data.snap_tree, self.data.snap_coords,
+                            self.data.snap_graph, self.data.snap_roads, self._snap_tolerance())
+
     def on_set_snap_layer(self):
-        idx = self._snap_combo.currentIndex()
-        name = self._snap_combo.currentText()
-        if name == "(none)" or not self.data.vector_layers:
-            self.data.snap_gdf = None
-            self.data.snap_tree = None
-            self.data.snap_coords = None
+        i = self._snap_combo.currentIndex() - 1      # "(none)" comes first
+        if 0 <= i < len(self.data.vector_layers):
+            self._use_snap_layer(self.data.vector_layers[i]['gdf'])
+            self._status_lbl.setText(f"Snap layer: {self._snap_combo.currentText()}")
+        else:
+            self._use_snap_layer(None)
             self._status_lbl.setText("Snap layer cleared")
-            self.canvas.redraw_all(self.data)
-            return
-        layer_idx = idx - 1  # offset for "(none)" at index 0
-        if 0 <= layer_idx < len(self.data.vector_layers):
-            gdf = self.data.vector_layers[layer_idx]['gdf']
-            self.data.snap_gdf = gdf
-            tree, coords = build_snap_tree(gdf)
-            self.data.snap_tree = tree
-            self.data.snap_coords = coords
-            n_v = len(coords) if coords is not None else 0
-            self._status_lbl.setText(f"Snap layer: {name}  ({n_v} snap points indexed @ 5 m spacing)")
-            self.canvas.redraw_all(self.data)
+        self.canvas.redraw_all(self.data)
 
     def _load_csv_points(self, path: str) -> pd.DataFrame:
         """Load comma-delimited CSV. Required columns: X, Y. Optional: Z, SP, LINE."""
@@ -3913,36 +4049,66 @@ class SeismicSurveyDesigner(QMainWindow):
         return result
 
     def on_load_source_csv(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load Source CSV", "", "CSV (*.csv *.txt);;All Files (*)")
-        if not path:
-            return
-        try:
-            df = self._load_csv_points(path)
-            self.data.loaded_sources = df
-            self._src_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
-            self._src_csv_lbl.setStyleSheet("color:green;font-size:9pt;")
-            self.canvas.fit_to_data(self.data)
-            self._after_edit(
-                f"Source CSV loaded: {len(df)} points from {os.path.basename(path)}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load source CSV:\n{e}")
+        self._load_stations('source')
 
     def on_load_receiver_csv(self):
+        self._load_stations('receiver')
+
+    def _load_stations(self, kind: str, append: bool = False):
+        """Load source or receiver stations from a CSV, in place of the loaded
+        ones or added to them (*append*)."""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Receiver CSV", "", "CSV (*.csv *.txt);;All Files (*)")
+            self, f"{'Append' if append else 'Load'} {kind.capitalize()} CSV", "",
+            "CSV (*.csv *.txt);;All Files (*)")
         if not path:
             return
+        name, attr = os.path.basename(path), f'loaded_{kind}s'
+        label = self._src_csv_lbl if kind == 'source' else self._rec_csv_lbl
         try:
             df = self._load_csv_points(path)
-            self.data.loaded_receivers = df
-            self._rec_csv_lbl.setText(f"{os.path.basename(path)}  ({len(df)} pts)")
-            self._rec_csv_lbl.setStyleSheet("color:green;font-size:9pt;")
-            self.canvas.fit_to_data(self.data)
-            self._after_edit(
-                f"Receiver CSV loaded: {len(df)} points from {os.path.basename(path)}")
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load receiver CSV:\n{e}")
+            QMessageBox.critical(self, "Error", f"Failed to load {kind} CSV:\n{e}")
+            return
+        old = getattr(self.data, attr)
+        files, notes = name, []
+        if append and old is not None and len(old):
+            # The same station twice would count double in the fold
+            twice = df[['x', 'y']].round(2).apply(tuple, axis=1).isin(
+                set(old[['x', 'y']].round(2).itertuples(index=False, name=None))).to_numpy()
+            if twice.any():
+                answer = QMessageBox.question(
+                    self, "Append CSV",
+                    f"{twice.sum()} of the {len(df)} stations in {name} are at the same place as "
+                    f"{kind}s that are already loaded. Leave them out?\n\n"
+                    "Choose No to add them anyway; they then count double in the fold.",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+                if answer not in (QMessageBox.Yes, QMessageBox.No):
+                    return
+                if answer == QMessageBox.Yes:
+                    df = df[~twice]
+                    notes.append(f"{twice.sum()} already loaded, left out")
+            if not len(df):
+                self._status_lbl.setText(f"Nothing added: all stations of {name} are already loaded")
+                return
+            # Line 1 of this file is not line 1 of the other: keep them apart, or
+            # Delete Line and Infill would treat them as one line
+            have, new = _loaded_line_values(old), _loaded_line_values(df)
+            if np.isin(new, have).any():
+                shift = 1000 * (int(max(have.max() - new.min(), 0)) // 1000 + 1)
+                df = df.assign(line=new + shift)
+                notes.append(f"its line numbers were already used, so {shift} was added to them")
+            n_new = len(df)
+            df = pd.concat([old, df], ignore_index=True)
+            files = f"{label.text().rsplit('  (', 1)[0]} + {name}"
+            msg = f"{n_new} {kind}s added from {name}, {len(df)} in total"
+        else:
+            msg = f"{kind.capitalize()} CSV loaded: {len(df)} points from {name}"
+        setattr(self.data, attr, df)
+        label.setText(f"{files}  ({len(df)} pts)")
+        label.setStyleSheet("color:green;font-size:9pt;")
+        self._show_stations(sources=kind == 'source', receivers=kind == 'receiver')
+        self.canvas.fit_to_data(self.data)
+        self._after_edit(msg + (f"  ({'; '.join(notes)})" if notes else ""))
 
     def on_zoom_out_full(self):
         self.canvas.fit_to_data(self.data)
@@ -4723,10 +4889,7 @@ class SeismicSurveyDesigner(QMainWindow):
                     layer_idx = i - 1
                     if 0 <= layer_idx < len(self.data.vector_layers):
                         gdf = self.data.vector_layers[layer_idx]['gdf']
-                        self.data.snap_gdf = gdf
-                        tree, coords = build_snap_tree(gdf)
-                        self.data.snap_tree = tree
-                        self.data.snap_coords = coords
+                        self._use_snap_layer(gdf)
                     break
 
         # --- CSV survey points ---

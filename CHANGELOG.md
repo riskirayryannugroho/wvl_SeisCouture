@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-29
+
+### Fixed
+- **Snapping to a shapefile**: lines now follow the road between your clicks. Before, the straight line between two clicks was snapped only where it happened to pass within 25 m of a road, so most of a winding road was missed, or the line jumped to another road, and the app still said "snapped".
+- When zoomed out, a click within 15 pixels of a road snaps, even if that is more than the max snap distance.
+- The status bar says so when a line is not snapped, or only partly.
+- With snapping on and no snap layer chosen, the first shapefile is used. The snap options say what is missing if there is none.
+
+### Added
+- While drawing with snapping on, a ring shows where the next click will snap, and the line is previewed along the road.
+- **Append** buttons for source and receiver CSVs, which add a file to the stations already loaded. Stations that are already there can be left out, and line numbers of different files are kept apart.
+
 ## 2026-12-28
 
 ### Changed
