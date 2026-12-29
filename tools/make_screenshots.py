@@ -154,6 +154,18 @@ def main():
     win._open_section(ssd.TAB_DESIGN, ssd.SEC_ADD, ssd.SUB_GRID)
     win._grid_layout_combo.setCurrentIndex(2)       # 26.6 degrees
     shot(app, win, '08_grid_slant.png')
+
+    # Orthogonal grid with a shot template
+    win._grid_layout_combo.setCurrentIndex(0)
+    win._put_grid_values({'length': 3900, 'width': 2900, 'rec_line_spacing': 200,
+                          'src_line_spacing': 200})
+    win.on_create_grid()
+    win._tmpl_along.setValue(1000)
+    win._tmpl_across.setValue(800)
+    win._chk_template.setChecked(True)
+    win._open_section(ssd.TAB_DESIGN, ssd.SEC_TEMPLATE)
+    win.on_zoom_out_full()
+    shot(app, win, '09_shot_template.png')
     win.close()
 
 

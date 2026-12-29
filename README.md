@@ -27,7 +27,7 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - **Orthogonal** or **slant** layouts (18.4°, 26.6°, 45° or any angle), with their own line and station spacings.
 - Draw the area on the map or type its size, centre and direction. A live preview shows the grid and its station counts before you create it.
 - **Move or rotate a grid later** by dragging it on the map, or by an exact distance or angle. Infill sources made on its receiver lines follow.
-- Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins.
+- Sources sit half a station away from the receivers. The preview tells you when the spacings do not keep all midpoints centred in their bins, when they give uneven fold, and how short the shortest offset is in the worst bin.
 
 ![Add 3D Grid: preview of a slanted grid over the basemap](docs/screenshots/08_grid_slant.png)
 
@@ -55,9 +55,12 @@ Built with PyQt5 + matplotlib, and runs on Windows, Linux and macOS.
 - A choice of colour maps (or your own three colours), adjustable minimum, maximum and opacity, and a CMP **bin grid** that is drawn faintly over the fold map.
 - **Fold map files**: export any fold map to CSV, and load two fold maps (A and B) to view them. 🚧 **Stacking A + B is under maintenance** and switched off for now.
 
-**Shot template / swath** 🚧 *under maintenance*
-- Planned: choose which receivers are live for each shot (receiver lines × receivers per line) and roll that template across the survey. The section is visible, but its settings are switched off.
-- Until then, the fold map counts **every receiver as live for every shot**, so it can be much higher than the fold of a real template survey.
+**Shot template / swath**
+- Set how far the **live receivers** reach from each shot, along and across the receiver lines. The fold map then counts only those receivers, as in a real survey rolled one receiver line at a time.
+- The map shows the live receivers of one shot. For a 3D grid you also see the number of lines and receivers, the expected fold, and where full fold starts.
+- Without a template, the fold map counts **every receiver as live for every shot**, which is much higher than the fold of a real survey. The Fold Map tab tells you which one is used.
+
+![Shot template: live receivers of one shot in the middle of a 3D grid](docs/screenshots/09_shot_template.png)
 
 **Data in and out**
 - Import existing source/receiver stations from CSV, and **append** more CSV files to them.
@@ -163,9 +166,9 @@ The window has five general tabs along the top. The sidebar shows all the tools 
     - *Draw*: the four drawing tools, *Finish* / *Cancel* for the line in progress, the source and receiver intervals, and smoothing. Tick **Snap new lines and points to a shapefile** to make them follow roads; the snap layer and max snap distance (default 25 m) appear while it is on.
     - *Add 3D Grid*: the layout, the spacings, the area, and moving or rotating a grid. Source line spacing is measured along the receiver lines and source spacing across them. *Move by* and *Rotate by* act on the newest grid; dragging acts on the grid you grab. Rotation is clockwise about the grid centre.
     - *Infill Sources*: fills a receiver line with regularly spaced sources. Pick a receiver line (or all of them), the source spacing in metres, and where to start (*In between receivers* or *On receivers*). Check the preview on the map, then click **Create Infill Sources**. Each receiver line produces one new source line, labelled e.g. `SrcLine 3 (infill CSV RecLine 1)`. You can undo it, or delete it like any other line.
-  - *Shot template / swath*: 🚧 under maintenance.
+  - *Shot template / swath*: tick **Use a shot template for the fold map** and set the distances along and across the receiver lines. Use multiples of the line spacings for an even fold. Then calculate the fold map again.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, whole 3D grid, in a box, in a polygon).
-- **Fold Map**: *Calculate Fold Map* (bin size and direction, automatic or manual offset classes, **Calculate**, and which offsets to show), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
+- **Fold Map**: *Calculate Fold Map* (bin size and direction, the shot template in use, automatic or manual offset classes, **Calculate**, and which offsets to show), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
 - **Help**: empty for now.
 
 ### Tools and keyboard shortcuts
@@ -313,7 +316,9 @@ wvl_SeisCouture/
 │   ├── example_roads.shp (+ .dbf .shx .prj .cpg)
 │   ├── example_sources.csv
 │   └── example_receivers.csv
-├── docs/screenshots/            # images used in this README
+├── docs/
+│   ├── knowledge_base.md        # 3D survey design explained, with book references
+│   └── screenshots/             # images used in this README
 └── tools/
     ├── make_example_data.py     # regenerates examples/
     └── make_screenshots.py      # regenerates docs/screenshots/ by driving the GUI
@@ -325,6 +330,18 @@ To regenerate the demo data and screenshots:
 uv run python tools/make_example_data.py
 uv run python tools/make_screenshots.py
 ```
+
+---
+
+## Knowledge base and reference
+
+New to 3D survey design? [**docs/knowledge_base.md**](docs/knowledge_base.md) explains the topics behind this app in simple words: grid layouts, spacings, shot templates, fold maps, offset classes and obstacles, with formulas, examples and a checklist.
+
+It is based on, and gives page numbers of:
+
+> Vermeer, G. J. O., 2012, *3D Seismic Survey Design*, 2nd edition: Geophysical References Series No. 12, Society of Exploration Geophysicists. ISBN 978-1-56080-303-4. <https://doi.org/10.1190/1.9781560803041>
+
+The shot template and the grid checks in the app follow this book. The book is copyrighted by SEG, so its PDF is not included here.
 
 ---
 

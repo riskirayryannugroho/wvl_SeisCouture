@@ -2,6 +2,12 @@
 
 ## 2026-12-29
 
+### Shot template and knowledge base
+- **Shot template / swath** now works; it was under maintenance. Set how far the live receivers reach along and across the receiver lines, and the fold map counts only those. The map shows the live receivers of one shot, and the panel shows the expected fold. It is off by default, so existing fold maps do not change.
+- The Fold Map tab and the statistics say whether a shot template is used. Changing it marks the fold map as out of date. It is saved with the session.
+- **Add 3D Grid** shows the shortest offset in the worst bin, and warns about source lines that are not a whole number of receiver spacings apart and about very different line spacings.
+- New [knowledge base](docs/knowledge_base.md) on 3D survey design, based on Vermeer (2012), *3D Seismic Survey Design*, 2nd edition. The README lists the book as reference.
+
 ### Fixed
 - **Snapping to a shapefile**: lines now follow the road between your clicks. Before, the straight line between two clicks was snapped only where it happened to pass within 25 m of a road, so most of a winding road was missed, or the line jumped to another road, and the app still said "snapped".
 - When zoomed out, a click within 15 pixels of a road snaps, even if that is more than the max snap distance.

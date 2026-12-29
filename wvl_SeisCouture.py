@@ -104,6 +104,7 @@ SNAP_STEP = 5.0         # metres between the points a road is sampled at
 SNAP_PIXELS = 15        # a click this close to a road on screen always snaps
 ROAD_GAP = 10.0         # a road ending this close to another one is joined to it (m)
 MAX_GRID_STATIONS = 100_000
+DEFAULT_TEMPLATE_OFFSET = 1600.0   # metres: 4 line spacings of the default 3D grid
 # 3D grid layouts: (label, source line slant in degrees away from orthogonal; None = typed)
 GRID_LAYOUTS = [("Orthogonal (90° crossing)", 0.0),
                 ("Slant 18.4° (1 across : 3 along)", float(np.degrees(np.arctan(1 / 3)))),
@@ -509,16 +510,37 @@ def bin_turn(direction: float) -> float:
     return turn if abs(turn) > 1e-3 else 0.0
 
 
+def live_pairs(src_xy: np.ndarray, rec_xy: np.ndarray, live: tuple) -> np.ndarray:
+    """(sources, receivers) mask: which receivers record which source.
+
+    *live* = (max offset along the receiver lines, max offset across them, direction
+    of the receiver lines in degrees from north). In regular geometry these two
+    offsets fully define the shot template that is rolled one line at a time
+    (Vermeer 2012, sections 2.3.3.5 and 4.1.2). One edge of the template is left
+    out, so that templates side by side share no receiver and the fold is regular.
+    """
+    max_along, max_across, direction = live
+    az = np.radians(direction)
+    dx = rec_xy[:, 0].reshape(1, -1) - src_xy[:, 0:1]
+    dy = rec_xy[:, 1].reshape(1, -1) - src_xy[:, 1:2]
+    along = dx * np.sin(az) + dy * np.cos(az)
+    across = dy * np.sin(az) - dx * np.cos(az)
+    eps = 0.001
+    return ((along > eps - max_along) & (along <= max_along + eps)
+            & (across > eps - max_across) & (across <= max_across + eps))
+
+
 def calculate_fold_map(src_xy: np.ndarray, rec_xy: np.ndarray,
                         bin_size: float = 25.0,
                         x_edges: np.ndarray = None,
                         y_edges: np.ndarray = None,
-                        nudge: float = 0.0):
+                        nudge: float = 0.0, live: tuple = None):
     """
     Compute full-offset CMP fold map using chunked vectorized broadcasting.
     CMP = midpoint between each source-receiver pair.
     *nudge* shifts the automatic bin edges a hair down. Turned coordinates carry
     round-off, which would scatter midpoints lying exactly on an edge.
+    *live* limits the receivers of each source, see live_pairs(); None = all live.
     """
     n_src, n_rec = len(src_xy), len(rec_xy)
     if n_src == 0 or n_rec == 0:
@@ -541,6 +563,9 @@ def calculate_fold_map(src_xy: np.ndarray, rec_xy: np.ndarray,
         src_chunk = src_xy[i:i + CHUNK]                       # (chunk, 2)
         cmp_x = (src_chunk[:, 0:1] + rec_xy[:, 0].reshape(1, -1)) / 2.0
         cmp_y = (src_chunk[:, 1:2] + rec_xy[:, 1].reshape(1, -1)) / 2.0
+        if live:
+            on = live_pairs(src_chunk, rec_xy, live)
+            cmp_x, cmp_y = cmp_x[on], cmp_y[on]
         h, _, _ = np.histogram2d(cmp_x.ravel(), cmp_y.ravel(),
                                   bins=[x_edges, y_edges])
         fold += h.T.astype(np.float32)
@@ -552,12 +577,13 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
                                  mode: str = 'auto',
                                  near_threshold=None,
                                  far_threshold=None,
-                                 far_max=None):
+                                 far_max=None, live: tuple = None):
     """
     Compute near/mid/far offset fold maps.
     Auto mode: split at 33rd and 66th percentile; far_max = max offset.
     Manual mode: use supplied near_threshold, far_threshold, and far_max.
     Far offset is value-bounded: far_threshold <= off <= far_max.
+    *live* limits the receivers of each source, see live_pairs(); None = all live.
     """
     n_src, n_rec = len(src_xy), len(rec_xy)
     if n_src == 0 or n_rec == 0:
@@ -568,7 +594,10 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
         sample = src_xy[::max(1, n_src // 5000)]
         off_x = sample[:, 0:1] - rec_xy[:, 0].reshape(1, -1)
         off_y = sample[:, 1:2] - rec_xy[:, 1].reshape(1, -1)
-        all_off = np.sqrt(off_x ** 2 + off_y ** 2).ravel()
+        all_off = np.sqrt(off_x ** 2 + off_y ** 2)
+        all_off = all_off[live_pairs(sample, rec_xy, live)] if live else all_off.ravel()
+        if not len(all_off):
+            return None, None, None, None, None, None
         near_max = float(np.percentile(all_off, 33))
         far_min  = float(np.percentile(all_off, 66))
         far_max  = float(np.max(all_off))
@@ -591,6 +620,9 @@ def calculate_offset_fold_maps(src_xy: np.ndarray, rec_xy: np.ndarray,
         off = np.sqrt((src_chunk[:, 0:1] - rec_xy[:, 0].reshape(1, -1)) ** 2 +
                       (src_chunk[:, 1:2] - rec_xy[:, 1].reshape(1, -1)) ** 2)
 
+        if live:
+            on = live_pairs(src_chunk, rec_xy, live)
+            cmp_x, cmp_y, off = cmp_x[on], cmp_y[on], off[on]
         for fold_arr, mask in [
             (fold_near, off < near_max),
             (fold_mid,  (off >= near_max) & (off < far_min)),
@@ -2402,7 +2434,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._grid_info = QLabel()
         self._grid_info.setWordWrap(True)
         self._grid_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self._grid_info.setMinimumHeight(5 * self.fontMetrics().height())
+        self._grid_info.setMinimumHeight(8 * self.fontMetrics().height())
         lay.addWidget(self._grid_info)
         self._btn_create_grid = QPushButton("Create Grid")
         lay.addWidget(self._btn_create_grid)
@@ -2450,35 +2482,45 @@ class SeismicSurveyDesigner(QMainWindow):
         return note
 
     def _build_template_page(self) -> QWidget:
-        """Placeholder: shows the planned settings, all disabled.
-
-        Plan: each salvo (sources between two rolls) records only into its own
-        template. Fold is then calculate_fold_map() per salvo with that salvo's
-        live receivers, summed on shared bin edges. In the full-fold area:
-          inline fold = receivers per line * receiver spacing / (2 * source line spacing)
-          cross-line fold = receiver lines / 2   (every source shot once)
-        """
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
-        lay.addWidget(self._maintenance_note(
-            "This will set which receivers are live for each shot, and roll them across the "
-            "survey. Until then, the fold map counts every receiver as live for every shot."))
 
-        self._template_group = QGroupBox("Planned settings")
+        about = QLabel("In the field, each shot is recorded only by the <b>live receivers</b> "
+                       "around it: the shot template. The template moves along with the shots. "
+                       "The map shows it for one shot in the middle of the survey.")
+        about.setWordWrap(True)
+        lay.addWidget(about)
+        self._chk_template = QCheckBox("Use a shot template for the fold map")
+        self._chk_template.setToolTip("Off: every receiver is live for every shot, "
+                                      "so the fold is higher than in a real survey")
+        lay.addWidget(self._chk_template)
+
+        self._template_group = QGroupBox("Live Receivers Around a Shot")
         gl = QGridLayout(self._template_group)
-        for row, (label, value) in enumerate([
-                ("Receiver lines in template:", 8), ("Live receivers per line:", 96),
-                ("Roll along (source lines):", 1), ("Roll across (receiver lines):", 1)]):
-            sb = QSpinBox()
-            sb.setRange(1, 10000)
-            sb.setValue(value)
-            gl.addWidget(QLabel(label), row, 0)
+        self._tmpl_along, self._tmpl_across = QDoubleSpinBox(), QDoubleSpinBox()
+        for row, (sb, text, tip) in enumerate([
+                (self._tmpl_along, "Along the lines, ± (m):",
+                 "Largest distance from shot to live receiver along the receiver lines.\n"
+                 "Use a multiple of the distance between source lines."),
+                (self._tmpl_across, "Across the lines, ± (m):",
+                 "Largest distance from shot to live receiver across the receiver lines.\n"
+                 "Use a multiple of the distance between receiver lines.")]):
+            sb.setRange(1.0, 100000.0); sb.setDecimals(1); sb.setSingleStep(100.0)
+            sb.setValue(DEFAULT_TEMPLATE_OFFSET)
+            sb.setKeyboardTracking(False)
+            sb.setToolTip(tip)
+            gl.addWidget(QLabel(text), row, 0)
             gl.addWidget(sb, row, 1)
-        gl.addWidget(QPushButton("Apply Template"), 4, 0, 1, 2)
         self._template_group.setEnabled(False)
         lay.addWidget(self._template_group)
+
+        self._template_info = QLabel()
+        self._template_info.setWordWrap(True)
+        self._template_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._template_info.setMinimumHeight(12 * self.fontMetrics().height())
+        lay.addWidget(self._template_info)
         lay.addStretch()
         return w
 
@@ -2681,6 +2723,9 @@ class SeismicSurveyDesigner(QMainWindow):
         ol.addWidget(self._offset_info)
         lay.addWidget(oc)
 
+        self._live_info = QLabel()
+        self._live_info.setWordWrap(True)
+        lay.addWidget(self._live_info)
         self._btn_calc = QPushButton("Calculate")
         self._btn_calc.setToolTip("Calculates the full fold map and its near, mid and far classes")
         self._btn_calc.setStyleSheet("font-weight:bold; padding:6px;")
@@ -2928,6 +2973,10 @@ class SeismicSurveyDesigner(QMainWindow):
         self._grid_layout_combo.currentIndexChanged.connect(lambda *_: self._update_preview())
         for spin in [self._grid_slant, *self._grid_spins.values()]:
             spin.valueChanged.connect(lambda *_: self._update_preview())
+        self._chk_template.toggled.connect(self._template_group.setEnabled)
+        for signal in [self._chk_template.toggled, self._tmpl_along.valueChanged,
+                       self._tmpl_across.valueChanged]:
+            signal.connect(lambda *_: (self._update_fold_state(), self._update_preview()))
         self._btn_create_grid.clicked.connect(self.on_create_grid)
         self._btn_move_grid.clicked.connect(self.on_move_grid_by)
         self._btn_rotate_grid.clicked.connect(self.on_rotate_grid_by)
@@ -3495,6 +3544,16 @@ class SeismicSurveyDesigner(QMainWindow):
         if not grid_midpoints_centred(p):
             text += ("<br><span style='color:#b35900'>With these spacings, midpoints are not "
                      "all centred in their bins</span>")
+        # Checks from Vermeer (2012): sections 2.4.2, 2.4.6.2, 4.1.2 and 4.4.8
+        rli, sli = p['rec_line_spacing'], p['src_line_spacing']
+        text += (f"<br>Shortest offset in the worst bin: about {np.hypot(rli, sli):.0f} m "
+                 "(smaller is better for shallow targets)")
+        if abs(sli / p['rec_spacing'] - round(sli / p['rec_spacing'])) > 1e-3:
+            text += ("<br><span style='color:#b35900'>Source lines should be a whole number of "
+                     "receiver spacings apart</span>")
+        if not 0.75 <= rli / sli <= 1.34:
+            text += ("<br><span style='color:#b35900'>Receiver and source lines have very "
+                     "different spacings: shallow fold will be uneven</span>")
         self._grid_info.setText(text)
 
     def on_create_grid(self):
@@ -3681,16 +3740,75 @@ class SeismicSurveyDesigner(QMainWindow):
 
     def _update_preview(self):
         """Refresh the map preview and summary of the open subtab. A preview
-        exists only while Add 3D Grid or Infill Sources is open."""
-        is_open = (self._main_tabs.currentIndex() == TAB_DESIGN
-                   and self._design_box.currentIndex() == SEC_ADD)
-        sub = self._add_tabs.currentIndex() if is_open else None
+        exists only while Add 3D Grid, Infill Sources or Shot template is open."""
+        section = (self._design_box.currentIndex()
+                   if self._main_tabs.currentIndex() == TAB_DESIGN else None)
+        sub = self._add_tabs.currentIndex() if section == SEC_ADD else None
         if sub == SUB_GRID:
             self._update_grid_preview()
         elif sub == SUB_INFILL:
             self._update_infill_preview()
+        elif section == SEC_TEMPLATE:
+            self._update_template_preview()
         elif self.canvas._preview_pts is not None or self.canvas._preview_rec is not None:
             self.canvas.set_preview()
+
+    def _template_settings(self) -> tuple:
+        """live_pairs() setting of the shot template, or () if all receivers are live."""
+        if not self._chk_template.isChecked():
+            return ()
+        return self._tmpl_along.value(), self._tmpl_across.value(), self._fold_direction()[0]
+
+    def _update_template_preview(self):
+        """Show the live receivers of one shot, and what the template means for the
+        newest 3D grid (formulas: Vermeer 2012, table 4.4)."""
+        live = self._template_settings()
+        src, rec = (df[['x', 'y']].to_numpy(dtype=np.float64) for df in
+                    (self.data.all_source_points(), self.data.all_receiver_points()))
+        if not live or not len(src) or not len(rec):
+            self.canvas.set_preview()
+            self._template_info.setText(
+                "Every receiver is live for every shot." if not live else
+                "Add sources and receivers first, for example with <b>Add 3D Grid</b>.")
+            return
+        middle = (src.min(axis=0) + src.max(axis=0)) / 2
+        shot = src[[np.hypot(*(src - middle).T).argmin()]]
+        on = live_pairs(shot, rec, live)[0]
+        self.canvas.set_preview(shot, rec[on])
+        text = f"<b>This shot:</b> {on.sum():,} live receivers"
+
+        def warn(message):
+            return f"<br><span style='color:#b35900'>{message}</span>"
+
+        along, across, direction = live
+        if self._grid_made is None or self._grid_made[1] not in self._grid_ids():
+            text += (f"<br>Receiver lines are taken to run {direction:.0f}° from north. Change it "
+                     "with the bin direction in the Fold Map tab.<br>"
+                     "The expected fold is shown for 3D grids only.")
+            self._template_info.setText(text)
+            return
+        p, grid_id = self._grid_made
+        rli, sli, ri, si = (p[k] for k in ('rec_line_spacing', 'src_line_spacing',
+                                           'rec_spacing', 'src_spacing'))
+        fold_along, fold_across = along / sli, across / rli
+        fold = fold_along * fold_across
+        in_bins = fold * self._bin_spin.value() ** 2 / (ri / 2 * si / 2)
+        text += (f"<br><b>Grid {grid_id}, full template:</b> {2 * across / rli:g} lines × "
+                 f"{2 * along / ri:g} receivers"
+                 f"<br><b>Expected fold:</b> {fold_along:.3g} along × {fold_across:.3g} across = "
+                 f"{fold:.3g} in {ri / 2:g} × {si / 2:g} m bins"
+                 f"<br>That is about <b>{in_bins:.0f}</b> in your "
+                 f"{self._bin_spin.value():g} m bins")
+        for value, step, where in [(along, sli, 'along'), (across, rli, 'across')]:
+            if abs(value / step - round(value / step)) > 1e-3 or value < step - 1e-3:
+                text += warn(f"Uneven fold: make the distance {where} a multiple of {step:g} m")
+        taper = max(along - sli, 0) / 2, max(across - rli, 0) / 2
+        if 2 * taper[0] >= p['length'] or 2 * taper[1] >= p['width']:
+            text += warn("The grid is too small to reach this fold")
+        elif max(taper) > 0:
+            text += (f"<br>Full fold starts about {taper[0]:.0f} m (along) and {taper[1]:.0f} m "
+                     "(across) inside the edge of the grid")
+        self._template_info.setText(text)
 
     def _update_infill_preview(self):
         plan = self._plan_infill()
@@ -3800,6 +3918,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._current_snap = self._snapshot()
         self._fold_snap = self._current_snap     # survey the fold map belongs to
         self._fold_offsets = self._offset_settings()     # offset classes likewise
+        self._fold_template = self._template_settings()  # and the shot template
         self._update_history_buttons()
 
     def _record_edit(self, description: str):
@@ -4219,7 +4338,8 @@ class SeismicSurveyDesigner(QMainWindow):
             self._current_snap is not self._fold_snap
             or self._bin_spin.value() != self.data.fold_bin_size
             or bin_turn(self._fold_direction()[0]) != self.data.fold_turn
-            or self._offset_settings() != self._fold_offsets)
+            or self._offset_settings() != self._fold_offsets
+            or self._template_settings() != self._fold_template)
 
     def _offset_settings(self) -> tuple:
         """(near, far min, far max) typed by the user, or () for automatic classes."""
@@ -4239,6 +4359,12 @@ class SeismicSurveyDesigner(QMainWindow):
         self._fold_dir_info.setText(f"Direction from grid {grid_id}" if grid_id else
                                     "No 3D grid: bins run north-south" if auto else
                                     "Direction typed by you")
+        live = self._template_settings()
+        self._live_info.setText(
+            f"Shot template: ±{live[0]:g} m along, ±{live[1]:g} m across the receiver lines" if live
+            else "No shot template: every receiver is live for every shot, so the fold is higher "
+                 "than in a real survey. Set one in Survey Design.")
+        self._live_info.setStyleSheet("font-size:9pt; color:" + ("gray;" if live else "#b35900;"))
         limits = self.data.offset_thresholds
         self._offset_info.setText(
             "Last result: near < {0:.0f} m, mid {0:.0f}–{1:.0f} m, far {1:.0f}–{2:.0f} m"
@@ -4282,6 +4408,9 @@ class SeismicSurveyDesigner(QMainWindow):
         if turn:
             src_xy, rec_xy = (rotate_clockwise(q, -turn, (0, 0)) for q in (src_xy, rec_xy))
 
+        template = self._template_settings()
+        live = (*template[:2], template[2] - turn) if template else None
+
         self._status_lbl.setText(
             f"Calculating fold map…  "
             f"({len(src_xy)} src × {len(rec_xy)} rec = {n_pairs:,} pairs,  bin={bin_size:.0f} m)")
@@ -4289,18 +4418,26 @@ class SeismicSurveyDesigner(QMainWindow):
 
         try:
             fold, x_edges, y_edges = calculate_fold_map(
-                src_xy, rec_xy, bin_size, nudge=0.001 if turn else 0.0)
+                src_xy, rec_xy, bin_size, nudge=0.001 if turn else 0.0, live=live)
+            if not fold.any():
+                self._status_lbl.setText("Fold map not calculated: no receiver is live")
+                QMessageBox.warning(self, "Warning",
+                                    "No receiver is live for any source. Make the shot template "
+                                    "larger (Survey Design > Shot template / swath).")
+                return
             self.data.fold_full = fold
             self.data.fold_turn = turn
             self._fold_snap = self._current_snap
             self._fold_offsets = offsets
+            self._fold_template = template
             self.data.fold_x_edges = x_edges
             self.data.fold_y_edges = y_edges
 
             near_t, far_t, far_max_t = offsets or (None, None, None)
             fn, fm, ff, nmax, fmin, fmax = calculate_offset_fold_maps(
                 src_xy, rec_xy, x_edges, y_edges, mode='manual' if offsets else 'auto',
-                near_threshold=near_t, far_threshold=far_t, far_max=far_max_t)
+                near_threshold=near_t, far_threshold=far_t, far_max=far_max_t,
+                live=live)
             self.data.fold_near, self.data.fold_mid, self.data.fold_far = fn, fm, ff
             self.data.offset_thresholds = (nmax, fmin, fmax)
             self._mark_fold_visible(True)
@@ -4596,6 +4733,8 @@ class SeismicSurveyDesigner(QMainWindow):
                 f"FOLD MAP  (bin = {self.data.fold_bin_size:.0f} m)",
                 *(["  ** OUT OF DATE: recalculate **"] if self._fold_is_stale() else []),
                 f"  Direction   : {90 + self.data.fold_turn:>8.1f} deg",
+                "  Live        : " + ("{0:g} x {1:g} m".format(*self._fold_template)
+                                      if self._fold_template else "all receivers"),
                 f"  Min fold    : {s['fold_min']:>8d}",
                 f"  Max fold    : {s['fold_max']:>8d}",
                 f"  Mean fold   : {s['fold_mean']:>8.2f}",
@@ -4747,6 +4886,9 @@ class SeismicSurveyDesigner(QMainWindow):
             'fold_auto_direction': self._chk_fold_auto.isChecked(),
             'fold_direction':      self._fold_dir.value(),
             'fold_stale':          self._fold_is_stale(),
+            'template_on':         self._chk_template.isChecked(),
+            'template_along':      self._tmpl_along.value(),
+            'template_across':     self._tmpl_across.value(),
             'fold_near':           self.data.fold_near,
             'fold_mid':            self.data.fold_mid,
             'fold_far':            self.data.fold_far,
@@ -5003,7 +5145,11 @@ class SeismicSurveyDesigner(QMainWindow):
                           (self._far_max_spin, 'far_max_threshold')]:
             if key in state:
                 spin.setValue(state[key])
+        self._tmpl_along.setValue(state.get('template_along', DEFAULT_TEMPLATE_OFFSET))
+        self._tmpl_across.setValue(state.get('template_across', DEFAULT_TEMPLATE_OFFSET))
+        self._chk_template.setChecked(state.get('template_on', False))
         self._fold_offsets = self._offset_settings()
+        self._fold_template = self._template_settings()
 
         # --- Canvas display flags ---
         self.canvas._show_sources   = state.get('show_sources', True)
