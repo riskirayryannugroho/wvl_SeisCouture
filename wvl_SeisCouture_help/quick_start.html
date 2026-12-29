@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quick start - wvl_SeisCouture Help</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<h1>Quick start</h1>
+<p>Make a small 3D survey and its fold map in about five minutes. You need only the example map in the <b>examples</b> folder of the app.</p>
+<ol>
+<li>Open the <b class="ui">File</b> tab and click <b class="ui">Load GeoTIFF</b>. Choose <b>example_basemap.tif</b>.</li>
+<li>Open <b class="ui">Survey Design</b>. In <b class="ui">Add sources and receivers</b>, open the subtab <b class="ui">Add 3D Grid</b>. The map shows a preview of a grid.</li>
+<li>Set <b class="ui">Between lines (m):</b> to <b>200</b> for receivers and <b>200</b> for sources. Click <b class="ui">Create Grid</b>.</li>
+<li>Open the section <b class="ui">Shot template / swath</b>. Tick <b class="ui">Use a shot template for the fold map</b>. Set both distances to <b>800</b>.</li>
+<li>Open <b class="ui">Fold Map</b> and click <b class="ui">Calculate</b>.</li>
+<li>The fold in the middle of the grid is <b>32</b>, and it falls towards the edges. This is normal.</li>
+<li>To keep your work, open <b class="ui">File</b> and click <b class="ui">Save Session</b>.</li>
+</ol>
+<p class="pic"><img src="images/quick_start.jpg" alt="The result: the fold map of the grid. Here the highest fold of the colours was set to 40 in the Display tab, so your colours look different."></p>
+<p class="caption">The result: the fold map of the grid. Here the highest fold of the colours was set to 40 in the Display tab, so your colours look different.</p>
+<p class="tip"><b>Made a mistake?</b> Click <b class="ui">↩ Undo</b> above the map, or press Ctrl+Z.</p>
+<h2>Where is what?</h2>
+<table border="1" cellspacing="0">
+<tr><th>Tab</th><th>What you do there</th></tr>
+<tr><td><b class="ui">File</b></td><td>Load maps, roads and stations; save your work; export</td></tr>
+<tr><td><b class="ui">Display</b></td><td>Show or hide things; change symbols and colours</td></tr>
+<tr><td><b class="ui">Survey Design</b></td><td>Add, move and delete sources and receivers; set the shot template</td></tr>
+<tr><td><b class="ui">Fold Map</b></td><td>Calculate the fold and see the numbers</td></tr>
+</table>
+<p class="nav">Next: <a href="load_data.html">Load a map, roads and CSV</a></p>
+</body>
+</html>

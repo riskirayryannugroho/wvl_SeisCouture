@@ -46,10 +46,11 @@ from PyQt5.QtWidgets import (
     QDoubleSpinBox, QSpinBox, QCheckBox, QRadioButton, QComboBox,
     QListWidget, QListWidgetItem, QFileDialog, QMessageBox,
     QToolBar, QToolButton, QTabBar, QStackedWidget, QAction, QActionGroup, QTextEdit, QSizePolicy,
-    QScrollArea, QToolBox, QGridLayout, QColorDialog, QAbstractSpinBox
+    QScrollArea, QToolBox, QGridLayout, QColorDialog, QAbstractSpinBox,
+    QTextBrowser
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QTimer
-from PyQt5.QtGui import QColor, QFont
+from PyQt5.QtCore import Qt, pyqtSignal, QEvent, QTimer, QUrl
+from PyQt5.QtGui import QColor, QDesktopServices, QFont
 
 # ============================================================
 # CONSTANTS
@@ -83,6 +84,18 @@ MODE_SECTION = {'delete_point': (SEC_DELETE, None), 'delete_line': (SEC_DELETE, 
                 'delete_rect': (SEC_DELETE, None), 'delete_poly': (SEC_DELETE, None),
                 'grid_area': (SEC_ADD, SUB_GRID), 'move_grid': (SEC_ADD, SUB_GRID),
                 'rotate_grid': (SEC_ADD, SUB_GRID)}      # others: SEC_ADD, SUB_DRAW
+# Help pages: (file, title, place in the app it is about as _open_section() arguments)
+HELP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'wvl_SeisCouture_help')
+HELP_TOPICS = [
+    ('quick_start.html',    "Quick start",                   (TAB_FILE,)),
+    ('load_data.html',      "Load a map, roads and CSV",     (TAB_FILE,)),
+    ('draw_and_snap.html',  "Draw lines and snap to roads",  (TAB_DESIGN, SEC_ADD, SUB_DRAW)),
+    ('grid_3d.html',        "Add, move and rotate a 3D grid", (TAB_DESIGN, SEC_ADD, SUB_GRID)),
+    ('infill.html',         "Infill sources",                (TAB_DESIGN, SEC_ADD, SUB_INFILL)),
+    ('fold_map.html',       "Shot template and fold map",    (TAB_FOLD,)),
+    ('delete_and_save.html', "Delete, undo, save and export", (TAB_DESIGN, SEC_DELETE)),
+    ('words_and_problems.html', "Word list and problems",    None),
+]
 HOVER_MODES = ('delete_point', 'delete_line', 'delete_grid')   # highlight what a click deletes
 DRAW_MODES = ('source_line', 'receiver_line', 'source_point', 'receiver_point')
 RECT_MODES = ('delete_rect', 'grid_area')     # modes that drag a rectangle
@@ -1930,7 +1943,13 @@ class SeismicSurveyDesigner(QMainWindow):
                                       " border:1px solid #d08a2e; border-radius:3px;")
         self._btn_stale.move(8, 8)
         self._btn_stale.hide()
-        splitter.addWidget(map_container)
+        # The Help tab shows its page in place of the map
+        right = QStackedWidget()
+        right.addWidget(map_container)
+        right.addWidget(self._help_view)
+        self._main_tabs.currentChanged.connect(
+            lambda tab: right.setCurrentIndex(int(tab == TAB_HELP)))
+        splitter.addWidget(right)
 
         splitter.setCollapsible(0, False)
         splitter.setStretchFactor(1, 1)     # extra width goes to the map
@@ -2012,6 +2031,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._act_go_home = make("🏠 Go to Home", "H", "Return to the remembered view")
         self._act_bin_grid = make("Bin grid", "G", "Show or hide the bin grid")
         self._act_bin_grid.setCheckable(True)
+        self._act_help = make("Help", "F1", "Help about the tool you are using")
 
     def _build_map_strip(self) -> QToolBar:
         """Small bar above the map with the tools needed in every tab."""
@@ -2047,7 +2067,7 @@ class SeismicSurveyDesigner(QMainWindow):
             ("Display",       self._build_display_tab(), "Layers, symbols, colours, saved view"),
             ("Survey Design", self._build_design_tab(),  "Add, infill and delete sources and receivers"),
             ("Fold Map",      self._build_fold_tab(),    "Calculate, compare and summarise fold"),
-            ("Help",          QWidget(),                 "Nothing here yet"),
+            ("Help",          self._build_help_tab(),    "How to use the app  [F1]"),
         ]:
             self._main_tabs.setTabToolTip(self._main_tabs.addTab(name), tip)
             stack.addWidget(self._scrollable(page))
@@ -2115,6 +2135,75 @@ class SeismicSurveyDesigner(QMainWindow):
             event.ignore()
             return True
         return super().eventFilter(obj, event)
+
+    # ---------- Help Tab ----------
+
+    def _build_help_tab(self) -> QWidget:
+        """Topic list. The page itself is shown in place of the map."""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+        lay.addWidget(QLabel("Choose a topic:"))
+        self._help_list = QListWidget()
+        self._help_list.setStyleSheet("QListWidget::item {padding:6px;}")
+        for _, title, _ in HELP_TOPICS:
+            self._help_list.addItem(title)
+        lay.addWidget(self._help_list, 1)
+        self._btn_help_goto = QPushButton("Go to This Tool")
+        self._btn_help_goto.setToolTip("Leave Help and open the part of the app this page is about")
+        lay.addWidget(self._btn_help_goto)
+        self._btn_help_browser = QPushButton("Open in Web Browser")
+        self._btn_help_browser.setToolTip("Read the page beside the app, or print it")
+        lay.addWidget(self._btn_help_browser)
+        hint = QLabel("Press F1 anywhere in the app to open the page about the tool you are using.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:gray;font-size:9pt;")
+        lay.addWidget(hint)
+
+        self._help_view = QTextBrowser()
+        self._help_view.setOpenExternalLinks(True)      # web links go to the web browser
+        self._help_view.document().setDocumentMargin(18)
+        self._help_list.currentRowChanged.connect(self._show_help_topic)
+        self._help_view.sourceChanged.connect(self._on_help_page_changed)
+        self._btn_help_goto.clicked.connect(self._on_help_goto)
+        self._btn_help_browser.clicked.connect(
+            lambda: QDesktopServices.openUrl(self._help_view.source()))
+        self._help_list.setCurrentRow(0)
+        return w
+
+    def _show_help_topic(self, row: int):
+        url = QUrl.fromLocalFile(os.path.join(HELP_DIR, HELP_TOPICS[row][0]))
+        if row >= 0 and url != self._help_view.source():
+            self._help_view.setSource(url)
+
+    def _on_help_page_changed(self, url: QUrl):
+        """Follow the links inside the pages in the topic list."""
+        row = [t[0] for t in HELP_TOPICS].index(url.fileName())
+        self._help_list.setCurrentRow(row)
+        self._btn_help_goto.setEnabled(HELP_TOPICS[row][2] is not None)
+
+    def _on_help_goto(self):
+        self._open_section(*HELP_TOPICS[self._help_list.currentRow()][2])
+
+    def _on_help_key(self):
+        """F1: open the page about the tab, section or subtab that is open."""
+        tab = self._main_tabs.currentIndex()
+        if tab == TAB_HELP:
+            return
+        here = (tab,)
+        if tab == TAB_DESIGN:
+            here += (self._design_box.currentIndex(),)
+            if here[1] == SEC_ADD:
+                here += (self._add_tabs.currentIndex(),)
+        elif tab == TAB_DISPLAY:
+            here = (TAB_FOLD,)                          # its colours are explained there
+        if here == (TAB_DESIGN, SEC_TEMPLATE):
+            here = (TAB_FOLD,)
+        # Last match: File is Load data rather than Quick start
+        row = max(i for i, t in enumerate(HELP_TOPICS) if t[2] == here)
+        self._help_list.setCurrentRow(row)
+        self._main_tabs.setCurrentIndex(TAB_HELP)
 
     # ---------- File Tab ----------
 
@@ -2977,6 +3066,7 @@ class SeismicSurveyDesigner(QMainWindow):
         for signal in [self._chk_template.toggled, self._tmpl_along.valueChanged,
                        self._tmpl_across.valueChanged]:
             signal.connect(lambda *_: (self._update_fold_state(), self._update_preview()))
+        self._act_help.triggered.connect(self._on_help_key)
         self._btn_create_grid.clicked.connect(self.on_create_grid)
         self._btn_move_grid.clicked.connect(self.on_move_grid_by)
         self._btn_rotate_grid.clicked.connect(self.on_rotate_grid_by)

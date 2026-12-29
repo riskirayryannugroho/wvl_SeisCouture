@@ -2,6 +2,11 @@
 
 ## 2026-12-29
 
+### Help
+- The **Help** tab now has eight how-to pages in simple English: quick start, loading data, drawing and snapping, 3D grids, infill, shot template and fold map, delete/undo/save/export, and a word list with common problems. They are HTML files inside the app and work without internet.
+- **F1** opens the page about the tool you are using. The pages can also be opened in a web browser, for reading beside the app or printing.
+- `tools/make_help_images.py` makes the pictures again after a change in the app.
+
 ### Shot template and knowledge base
 - **Shot template / swath** now works; it was under maintenance. Set how far the live receivers reach along and across the receiver lines, and the fold map counts only those. The map shows the live receivers of one shot, and the panel shows the expected fold. It is off by default, so existing fold maps do not change.
 - The Fold Map tab and the statistics say whether a shot template is used. Changing it marks the fold map as out of date. It is saved with the session.

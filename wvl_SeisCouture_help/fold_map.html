@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shot template and fold map - wvl_SeisCouture Help</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<h1>Shot template and fold map</h1>
+<p><b>Fold</b> is how many source-receiver pairs have their midpoint in the same small square, called a <b>bin</b>. More fold usually means a clearer result.</p>
+<h2>1. Set the shot template</h2>
+<p>In the field, a shot is recorded only by the receivers around it, not by all of them. Tell the app how far they reach:</p>
+<ol>
+<li>Go to <b class="ui">Survey Design</b> and open <b class="ui">Shot template / swath</b>.</li>
+<li>Tick <b class="ui">Use a shot template for the fold map</b>.</li>
+<li>Type how far the live receivers reach from the shot, along and across the receiver lines. Use multiples of the distances between lines.</li>
+</ol>
+<p class="pic"><img src="images/template.jpg" alt="The live receivers of one shot (white triangles), and the expected fold on the left"></p>
+<p class="caption">The live receivers of one shot (white triangles), and the expected fold on the left</p>
+<p class="warn"><b>Without a template, every receiver counts for every shot.</b> The fold is then much higher than in a real survey.</p>
+<h2>2. Calculate</h2>
+<ol>
+<li>Open the <b class="ui">Fold Map</b> tab.</li>
+<li>Set the <b class="ui">Bin Size (m):</b>. Half the receiver spacing, or a multiple of it, is a good choice.</li>
+<li>Click <b class="ui">Calculate</b>.</li>
+<li>In <b class="ui">Show offsets:</b>, choose the full, near, mid or far offsets.</li>
+</ol>
+<p>When you change the survey, a warning appears on the map: the fold map is out of date. Click it to calculate again.</p>
+<h2>3. Read the map</h2>
+<ul>
+<li><b>Fold falls near the edges.</b> This is normal. Make the survey larger than the area you want to see.</li>
+<li><b>Holes or stripes in the middle</b> mean missing stations, or template distances that are not multiples of the line distances.</li>
+<li><b>Larger bins show higher fold.</b> The survey did not get better. Compare maps only at the same bin size.</li>
+<li><b>Near offsets</b> show how well shallow layers are covered.</li>
+</ul>
+<h2>4. Change the colours</h2>
+<p>In the <b class="ui">Display</b> tab, choose the colours and set the lowest and highest fold of the colour scale. Use the same values for maps that you want to compare.</p>
+<h2>Compare with an older map</h2>
+<p>Export a map with the <b class="ui">Fold Map</b> button in the <b class="ui">File</b> tab. Load it later with <b class="ui">Load Map A</b> or <b class="ui">Load Map B</b> in <b class="ui">Compare maps</b>, and choose which map to show. Adding maps A and B is under maintenance.</p>
+<p class="nav">Previous: <a href="infill.html">Infill sources</a> | Next: <a href="delete_and_save.html">Delete, undo, save and export</a></p>
+</body>
+</html>

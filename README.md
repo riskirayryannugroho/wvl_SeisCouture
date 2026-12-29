@@ -169,7 +169,7 @@ The window has five general tabs along the top. The sidebar shows all the tools 
   - *Shot template / swath*: tick **Use a shot template for the fold map** and set the distances along and across the receiver lines. Use multiples of the line spacings for an even fold. Then calculate the fold map again.
   - *Delete*: what to delete (Sources / Receivers / Both) and how (one point, whole line, whole 3D grid, in a box, in a polygon).
 - **Fold Map**: *Calculate Fold Map* (bin size and direction, the shot template in use, automatic or manual offset classes, **Calculate**, and which offsets to show), *Compare maps* (load and choose between maps A and B; stacking is under maintenance) and *Statistics*.
-- **Help**: empty for now.
+- **Help**: short how-to pages with pictures, shown in place of the map; they work without internet. Press **F1** anywhere to open the page about the tool you are using. **Go to This Tool** takes you back to it.
 
 ### Tools and keyboard shortcuts
 
@@ -316,6 +316,7 @@ wvl_SeisCouture/
 │   ├── example_roads.shp (+ .dbf .shx .prj .cpg)
 │   ├── example_sources.csv
 │   └── example_receivers.csv
+├── wvl_SeisCouture_help/        # HTML pages and pictures of the Help tab
 ├── docs/
 │   ├── knowledge_base.md        # 3D survey design explained, with book references
 │   └── screenshots/             # images used in this README

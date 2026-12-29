@@ -41,3 +41,7 @@ constraint-dependencies = ["pyqt5-qt5<=5.15.2; sys_platform == 'win32'"]
 
 [tool.setuptools]
 py-modules = ["wvl_SeisCouture"]
+packages = ["wvl_SeisCouture_help"]        # the pages of the Help tab
+
+[tool.setuptools.package-data]
+wvl_SeisCouture_help = ["*.html", "*.css", "images/*"]
