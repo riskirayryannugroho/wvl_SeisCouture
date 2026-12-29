@@ -2,6 +2,10 @@
 
 ## 2026-12-29
 
+### Kuju example
+- New example in `examples/kuju/`: a finished session with its basemap, roads and station CSVs. The README quick start uses it. The synthetic example data moved to `examples/dummy/`.
+- **Load Session** finds the GeoTIFF and shapefiles in the folder of the session file when they are not at their saved paths, so a session can be shared together with its files.
+
 ### Help
 - The **Help** tab now has eight how-to pages in simple English: quick start, loading data, drawing and snapping, 3D grids, infill, shot template and fold map, delete/undo/save/export, and a word list with common problems. They are HTML files inside the app and work without internet.
 - **F1** opens the page about the tool you are using. The pages can also be opened in a web browser, for reading beside the app or printing.

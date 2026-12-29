@@ -15,10 +15,12 @@ Thumbs.db
 
 # Survey sessions and working outputs (may contain project data)
 *.ssd
+!examples/kuju/survey_session_Kuju_example.ssd
 *_export*.csv
 fold_*.csv
 
-# Large rasters — keep only the small example basemap
+# Large rasters — keep only the example basemaps
 *.tif
 *.tiff
-!examples/example_basemap.tif
+!examples/dummy/example_basemap.tif
+!examples/kuju/Kuju_TOPO_JGD2011_HR.tif

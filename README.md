@@ -137,19 +137,37 @@ Maintainers can bump dependency versions with `uv lock --upgrade`, test, and the
 
 ---
 
-## Quick start with the example data
+## Quick start with the Kuju example
 
-The `examples/` folder holds a small **synthetic** dataset in WGS 84 / UTM 54N (EPSG:32654): a 4 × 3 km hillshade basemap, five roads, 507 receivers and 130 sources.
+The `examples/kuju/` folder holds a survey design for the Kuju area (Japan) in JGD2011 / Japan Plane Rectangular CS II (EPSG:6670):
 
-1. **File tab → Load GeoTIFF** → `examples/example_basemap.tif`. The EPSG field switches to `32654`.
-2. **File tab → Load Shapefile** → `examples/example_roads.shp`.
-3. **Survey Design tab → Add sources and receivers → Draw**: tick **Snap new lines and points to a shapefile**. `example_roads.shp` is chosen automatically.
-4. **File tab → Load Receiver CSV** → `examples/example_receivers.csv`.
-5. Press **S** (or click **Survey Design → ✦ Source line**), left-click along one of the north–south tracks, then **right-click** to finish. A source line appears at 50 m spacing, snapped to the track.
-6. **Fold Map tab → Calculate**. Use the *Show offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
+| File | Contents |
+|---|---|
+| `survey_session_Kuju_example.ssd` | The finished session: all stations below, one digitized receiver line with infill sources, and the fold maps |
+| `Kuju_TOPO_JGD2011_HR.tif` | Topographic basemap, 20 × 15 km at 2 m per pixel (48 MB) |
+| `Roads_Tracks_Acess_Kuju.shp` | 1,485 roads and tracks, from OpenStreetMap (© OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright)) |
+| `sources_contributing.csv`, `receivers_contributing.csv` | 167 contributing sources and 223 contributing receivers |
+| `new_sources.csv`, `new_receivers.csv` | 193 new sources and 137 new receivers |
+
+### Open the finished session
+
+**File tab → Load Session** → `examples/kuju/survey_session_Kuju_example.ssd`. The basemap, the roads, 379 sources, 400 receivers and the fold map (25 m bins, maximum fold 115) appear. Keep the `.ssd` in the same folder as the `.tif` and `.shp`, so that the app finds them.
+
+![Kuju example: full-offset fold map over the topographic basemap](docs/screenshots/10_kuju_example.png)
+
+### Or build it step by step
+
+1. **File tab → Load GeoTIFF** → `Kuju_TOPO_JGD2011_HR.tif`. The EPSG field switches to `6670`.
+2. **File tab → Load Shapefile** → `Roads_Tracks_Acess_Kuju.shp`.
+3. **File tab → Load Source CSV** → `sources_contributing.csv`, then **Append** next to it → `new_sources.csv`. You now have 360 sources.
+4. **File tab → Load Receiver CSV** → `receivers_contributing.csv`, then **Append** next to it → `new_receivers.csv`. You now have 360 receivers.
+5. **Fold Map tab → Calculate**. The maximum fold is 94. Use the *Show offsets* list to switch between *Full / Near / Mid / Far*. Colours are set in the **Display** tab.
+6. To add a line: **Survey Design tab → Add sources and receivers → Draw**, tick **Snap new lines and points to a shapefile** and choose `Roads_Tracks_Acess_Kuju.shp`. Press **R** (receivers) or **S** (sources), left-click along a road, then **right-click** to finish. Calculate the fold map again to see the difference.
 7. **File tab → Export → Sources / Receivers** to save the design.
 
-To skip digitizing, load `examples/example_sources.csv` as the source CSV instead of step 5. Alternatively, go to **Survey Design → Add sources and receivers → Infill Sources** and click **Create Infill Sources** to put sources along the receiver lines.
+### Small synthetic dataset
+
+`examples/dummy/` holds a small made-up dataset in WGS 84 / UTM 54N (EPSG:32654): a 4 × 3 km hillshade basemap, five roads, 507 receivers and 130 sources. The Help tab and most screenshots in this README use it. Load `example_basemap.tif`, `example_roads.shp`, `example_receivers.csv` and `example_sources.csv` in the same way.
 
 ---
 
@@ -251,7 +269,7 @@ Only non-zero bins are written. On load, the bin size is inferred from the spaci
 
 ### Session file (`.ssd`)
 
-A session stores the CSV-loaded stations, the digitized lines and points, the settings, the fold maps, and the *paths* to the loaded GeoTIFF and shapefiles. If you move those GIS files, reload them after opening the session.
+A session stores the CSV-loaded stations, the digitized lines and points, the settings, the fold maps, and the *paths* to the loaded GeoTIFF and shapefiles. If a file is no longer at its saved path, the app looks for the same file name in the folder of the session file. To share a session, keep the GIS files next to it. Otherwise, reload them after opening the session.
 
 > ⚠️ Session files are Python **pickles**. Only open `.ssd` files that you or someone you trust created, because loading a pickle can run arbitrary code.
 
@@ -311,21 +329,28 @@ wvl_SeisCouture/
 ├── pyproject.toml               # dependencies + the wvl_SeisCouture command
 ├── uv.lock                      # exact, cross-platform dependency versions (commit it)
 ├── .python-version              # Python version uv uses (3.12)
-├── examples/                    # synthetic demo data (EPSG:32654)
-│   ├── example_basemap.tif
-│   ├── example_roads.shp (+ .dbf .shx .prj .cpg)
-│   ├── example_sources.csv
-│   └── example_receivers.csv
+├── examples/
+│   ├── kuju/                    # Kuju survey example (EPSG:6670)
+│   │   ├── survey_session_Kuju_example.ssd
+│   │   ├── Kuju_TOPO_JGD2011_HR.tif
+│   │   ├── Roads_Tracks_Acess_Kuju.shp (+ .dbf .shx .prj .cpg)
+│   │   ├── sources_contributing.csv, receivers_contributing.csv
+│   │   └── new_sources.csv, new_receivers.csv
+│   └── dummy/                   # small synthetic dataset (EPSG:32654)
+│       ├── example_basemap.tif
+│       ├── example_roads.shp (+ .dbf .shx .prj .cpg)
+│       ├── example_sources.csv
+│       └── example_receivers.csv
 ├── wvl_SeisCouture_help/        # HTML pages and pictures of the Help tab
 ├── docs/
 │   ├── knowledge_base.md        # 3D survey design explained, with book references
 │   └── screenshots/             # images used in this README
 └── tools/
-    ├── make_example_data.py     # regenerates examples/
+    ├── make_example_data.py     # regenerates examples/dummy/
     └── make_screenshots.py      # regenerates docs/screenshots/ by driving the GUI
 ```
 
-To regenerate the demo data and screenshots:
+To regenerate the synthetic data and the screenshots made with it (all except `10_kuju_example.png`):
 
 ```bash
 uv run python tools/make_example_data.py

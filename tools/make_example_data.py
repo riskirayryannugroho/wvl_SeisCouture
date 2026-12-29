@@ -1,5 +1,5 @@
 """
-Generate the synthetic example dataset in ../examples/.
+Generate the synthetic example dataset in ../examples/dummy/.
 
 Everything here is made up: a procedurally generated hillshade basemap, a
 handful of sinuous "roads", and source/receiver stations placed along them.
@@ -20,7 +20,7 @@ from shapely.geometry import LineString
 from matplotlib import colormaps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, '..', 'examples')
+OUT = os.path.join(HERE, '..', 'examples', 'dummy')
 
 EPSG = 32654
 X0, Y0 = 480_000.0, 4_730_000.0   # lower-left corner of the area

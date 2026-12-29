@@ -12,6 +12,7 @@ Run:
 """
 
 import copy
+import ntpath
 import sys
 import time
 import os
@@ -4918,7 +4919,7 @@ class SeismicSurveyDesigner(QMainWindow):
         try:
             with open(path, 'rb') as f:
                 state = pickle.load(f)
-            self._apply_state(state)
+            self._apply_state(state, os.path.dirname(os.path.abspath(path)))
             self._reset_history()
             if state.get('fold_stale'):
                 self._fold_snap = None
@@ -5024,7 +5025,17 @@ class SeismicSurveyDesigner(QMainWindow):
                                   'made': self._grid_made},
         }
 
-    def _apply_state(self, state: dict):
+    @staticmethod
+    def _find_gis_file(saved_path, session_dir):
+        """The saved path or, if it is gone, a file of that name beside the session."""
+        if saved_path and session_dir and not os.path.isfile(saved_path):
+            # ntpath splits Windows and POSIX paths alike
+            beside = os.path.join(session_dir, ntpath.basename(saved_path))
+            if os.path.isfile(beside):
+                return beside
+        return saved_path
+
+    def _apply_state(self, state: dict, session_dir: str = ''):
         """Restore application state from a saved session dict."""
         if state.get('version') != 1:
             raise ValueError("Incompatible session file version.")
@@ -5059,7 +5070,7 @@ class SeismicSurveyDesigner(QMainWindow):
         self._epsg_edit.setText(state.get('epsg_text', str(DEFAULT_EPSG)))
 
         # --- Raster ---
-        raster_path = state.get('raster_path')
+        raster_path = self._find_gis_file(state.get('raster_path'), session_dir)
         if raster_path and os.path.isfile(raster_path):
             try:
                 ds = rasterio.open(raster_path)
@@ -5082,6 +5093,7 @@ class SeismicSurveyDesigner(QMainWindow):
                        if self._epsg_edit.text().isdigit() else DEFAULT_EPSG)
         _enc = ['utf-8', 'cp932', 'shift_jis', 'latin-1', 'cp1252']
         for shp_path in state.get('shapefile_paths', []):
+            shp_path = self._find_gis_file(shp_path, session_dir)
             if not os.path.isfile(shp_path):
                 continue
             try:

@@ -16,7 +16,7 @@ import geopandas as gpd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..'))
-EX = os.path.join(ROOT, 'examples')
+EX = os.path.join(ROOT, 'examples', 'dummy')
 OUT = os.path.join(ROOT, 'docs', 'screenshots')
 sys.path.insert(0, ROOT)
 
